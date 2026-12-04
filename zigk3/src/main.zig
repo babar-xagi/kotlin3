@@ -8,7 +8,7 @@ const pkg = @import("pkg");
 const runner = @import("runner.zig");
 const fs_util = pkg.fs_util;
 
-const K3_VERSION = "0.7.0";
+const K3_VERSION = "0.8.0";
 
 fn printHelp(w: *std.Io.Writer) !void {
     try w.writeAll(

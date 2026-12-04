@@ -9,7 +9,7 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 BENCH_SRC = BASE_DIR / "benches" / "compute_benchmark.kt"
-K3_BIN = BASE_DIR / "target" / "release" / "k3"
+K3_BIN = BASE_DIR / "zigk3" / "zig-out" / "bin" / "k3"
 K2_JAR = Path("/tmp/bench_k2.jar")
 K3_JAR = Path("/tmp/bench_k3.jar")
 

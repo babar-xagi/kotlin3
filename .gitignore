@@ -1,12 +1,9 @@
-# Rust build artifacts
-target/
-**/*.rs.bk
-Cargo.lock
-
 # Zig build artifacts
 zig-cache/
 .zig-cache/
 zig-out/
+zigk3/.zig-cache/
+zigk3/zig-out/
 
 # JVM / Class files
 *.class

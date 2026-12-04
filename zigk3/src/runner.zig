@@ -143,7 +143,7 @@ fn runSingleFile(
     const pid = fs_util.getPid();
 
     if (use_fast) {
-        const hash = pkg.computeSourcesHash(alloc, io, &.{file}, &.{"fast-v0.7.0"}) catch {
+        const hash = pkg.computeSourcesHash(alloc, io, &.{file}, &.{"fast-v0.8.0"}) catch {
             return ctx.fail("Failed hashing source file");
         };
         const jar_path = if (!no_cache) blk: {

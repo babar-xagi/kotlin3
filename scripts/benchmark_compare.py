@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-K3_BIN = BASE_DIR / "target" / "release" / "k3"
+K3_BIN = BASE_DIR / "zigk3" / "zig-out" / "bin" / "k3"
 
 def find_tool(name, fallback):
     p = shutil.which(name)
