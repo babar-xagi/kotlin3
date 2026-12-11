@@ -1,0 +1,1208 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kotlin3 (rustk3) vs Official kotlinc 2.5.0 — Visual Benchmark Report</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --card: #121826;
+      --content: #1a2234;
+      --border: #263147;
+      --card-border: #1f2a3f;
+      --fg: #eef2ff;
+      --muted: #94a3b8;
+      --placeholder: #64748b;
+      --primary: #3b82f6;
+      --primary-fg: #ffffff;
+      --success: #22c55e;
+      --warning: #f59e0b;
+      --error: #ef4444;
+      --accent: #a855f7;
+      --chart-1: #38bdf8;
+      --chart-2: #818cf8;
+      --chart-3: #fbbf24;
+      --chart-4: #fb7185;
+      --chart-5: #34d399;
+      --chart-6: #c084fc;
+      --shadow: 0 12px 30px rgba(0, 0, 0, 0.4);
+    }
+    [data-theme="light"] {
+      --bg: #f4f7fb;
+      --card: #ffffff;
+      --content: #f1f5f9;
+      --border: #cbd5e1;
+      --card-border: #e2e8f0;
+      --fg: #0f172a;
+      --muted: #475569;
+      --placeholder: #94a3b8;
+      --primary: #2563eb;
+      --primary-fg: #ffffff;
+      --success: #16a34a;
+      --warning: #d97706;
+      --error: #dc2626;
+      --accent: #7c3aed;
+      --chart-1: #0284c7;
+      --chart-2: #4f46e5;
+      --chart-3: #d97706;
+      --chart-4: #e11d48;
+      --chart-5: #059669;
+      --chart-6: #9333ea;
+      --shadow: 0 10px 25px rgba(15, 23, 42, 0.1);
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.92em;
+    }
+    .container {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 20px 16px 40px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 20px;
+    }
+    .subcard {
+      background: var(--content);
+      border: 1px solid var(--card-border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .header-top {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 21px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    h2 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 650;
+    }
+    .muted { color: var(--muted); font-size: 12.5px; margin: 3px 0 0; }
+    .badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      background: var(--content);
+      border: 1px solid var(--border);
+      color: var(--fg);
+    }
+    .badge-ok { color: var(--success); }
+    .badge-muted { color: var(--muted); }
+    .theme-btn {
+      padding: 5px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--content);
+      color: var(--fg);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .theme-btn:hover { border-color: var(--primary); }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 14px;
+    }
+    @media (max-width: 1024px) { .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+    @media (max-width: 600px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .kpi-label { font-size: 12px; color: var(--muted); }
+    .kpi-val { font-size: 19px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
+    .kpi-val span { font-size: 12px; font-weight: 400; color: var(--muted); }
+    .kpi-sub { font-size: 12px; font-weight: 600; color: var(--success); margin-top: 2px; }
+    .kpi-sub-blue { color: var(--chart-1); }
+
+    .tabs {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      padding-bottom: 2px;
+    }
+    .nav-tab {
+      padding: 8px 14px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all 120ms ease;
+    }
+    .nav-tab:hover { background: var(--content); color: var(--fg); }
+    .nav-tab[aria-selected="true"] {
+      background: var(--primary);
+      color: var(--primary-fg);
+      border-color: var(--primary);
+    }
+
+    .pill-group { display: inline-flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    .pill-btn {
+      padding: 4px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--content);
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .pill-btn:hover { color: var(--fg); }
+    .pill-btn[aria-pressed="true"] {
+      background: var(--primary);
+      color: var(--primary-fg);
+      border-color: var(--primary);
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: 2fr 1fr;
+      gap: 16px;
+    }
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 960px) {
+      .grid-2, .grid-3 { grid-template-columns: 1fr; }
+      .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 560px) { .grid-4 { grid-template-columns: 1fr; } }
+
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 10px;
+    }
+    .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+    .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; flex-shrink: 0; }
+    .scroll-x { width: 100%; overflow-x: auto; }
+    .hidden { display: none !important; }
+    .stack { display: flex; flex-direction: column; gap: 16px; }
+
+    .overlap-bar {
+      width: 100%;
+      height: 36px;
+      border-radius: 9px;
+      overflow: hidden;
+      display: flex;
+      border: 1px solid var(--card-border);
+      font-size: 12px;
+      font-weight: 700;
+      margin: 10px 0 14px;
+    }
+    .overlap-seg {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      white-space: nowrap;
+      overflow: hidden;
+      cursor: pointer;
+    }
+
+    .bar-hover { transition: opacity 130ms ease, filter 130ms ease; }
+    .bar-hover:hover { opacity: 0.85; filter: brightness(1.08); }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+      font-variant-numeric: tabular-nums;
+      min-width: 580px;
+    }
+    th {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      color: var(--muted);
+      font-weight: 600;
+    }
+    td {
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--card-border);
+    }
+    .tr-num { text-align: right; }
+    .row-highlight { background: var(--content); font-weight: 600; }
+
+    .donut-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 18px;
+    }
+    .donut-legend { flex: 1; min-width: 220px; display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
+    .donut-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      padding: 3px 0;
+      border-bottom: 1px solid var(--card-border);
+    }
+    .donut-row:last-child { border-bottom: none; }
+
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .input-ctrl {
+      padding: 6px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--content);
+      color: var(--fg);
+      font-size: 12.5px;
+    }
+    .input-ctrl::placeholder { color: var(--placeholder); }
+
+    .cat-row {
+      display: grid;
+      grid-template-columns: 200px 1fr 165px;
+      align-items: center;
+      gap: 12px;
+      padding: 6px 8px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+    .cat-row:hover { background: var(--content); }
+    @media (max-width: 680px) {
+      .cat-row { grid-template-columns: 1fr; gap: 5px; }
+    }
+    .cat-bar-track {
+      position: relative;
+      height: 18px;
+      border-radius: 6px;
+      background: var(--content);
+      border: 1px solid var(--card-border);
+      overflow: hidden;
+    }
+    .cat-bar-fill {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      border-radius: 5px;
+    }
+    .cat-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .cat-nums { display: flex; justify-content: flex-end; gap: 10px; font-variant-numeric: tabular-nums; }
+
+    .note-box {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 9px;
+      background: var(--content);
+      border: 1px solid var(--card-border);
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .note-box strong { color: var(--fg); }
+
+    footer {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 12px;
+      border-top: 1px solid var(--card-border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    #tooltip {
+      position: fixed;
+      z-index: 999;
+      opacity: 0;
+      pointer-events: none;
+      padding: 9px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--fg);
+      font-size: 12px;
+      box-shadow: var(--shadow);
+      max-width: 290px;
+      transition: opacity 100ms ease;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <!-- HEADER -->
+    <header class="card">
+      <div class="header-top">
+        <div>
+          <div class="badges" style="margin-bottom:4px">
+            <h1>Kotlin3 (<code style="color:var(--chart-1)">rustk3 v0.9.0</code>) Official Benchmark Report</h1>
+            <span class="badge badge-ok">0% kotlinc fallback</span>
+          </div>
+          <p class="muted">
+            All 6,208 eligible single-file JVM tests from official <code>JetBrains/kotlin</code> (<code>codegen/box/</code>) + 771 <code>psi/</code> syntax tests + repo examples &amp; compute workloads verified on OpenJDK 27 <code>-Xverify:all</code>.
+          </p>
+        </div>
+        <div class="badges">
+          <span class="badge"><code>kotlinc 2.5.0</code></span>
+          <span class="badge"><code>rustk3 --fast</code></span>
+          <span class="badge badge-muted"><code>zigk3</code> skipped</span>
+          <button id="theme-toggle" class="theme-btn" type="button">Light Mode</button>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="subcard">
+          <div class="kpi-label">All Box Pass</div>
+          <div class="kpi-val">2,532 <span>/ 6,208</span></div>
+          <div class="kpi-sub">40.79% (&uarr; 5.24&times;)</div>
+        </div>
+        <div class="subcard">
+          <div class="kpi-label">Pure-Core Pass</div>
+          <div class="kpi-val">1,297 <span>/ 2,621</span></div>
+          <div class="kpi-sub">49.48% (&uarr; 6.65&times;)</div>
+        </div>
+        <div class="subcard">
+          <div class="kpi-label">Lex &amp; Parse</div>
+          <div class="kpi-val">6,100 <span>/ 6,208</span></div>
+          <div class="kpi-sub">98.26% (+50.8 pp)</div>
+        </div>
+        <div class="subcard">
+          <div class="kpi-label">Compiler Crashes</div>
+          <div class="kpi-val">0 <span>/ 6,208</span></div>
+          <div class="kpi-sub">Down from 5 (-100%)</div>
+        </div>
+        <div class="subcard">
+          <div class="kpi-label">JVM VerifyErrors</div>
+          <div class="kpi-val">263 <span>(4.24%)</span></div>
+          <div class="kpi-sub">Down from 1,344 (-80%)</div>
+        </div>
+        <div class="subcard">
+          <div class="kpi-label">Median Compile</div>
+          <div class="kpi-val">11.28 <span>ms</span></div>
+          <div class="kpi-sub kpi-sub-blue">75&times; warm / 2,000&times; cold</div>
+        </div>
+      </div>
+    </header>
+
+    <!-- TABS -->
+    <nav class="tabs" role="tablist">
+      <button class="nav-tab" role="tab" aria-selected="true" data-tab="overview">1. Overview &amp; Pipeline</button>
+      <button class="nav-tab" role="tab" aria-selected="false" data-tab="failures">2. Failure Anatomy</button>
+      <button class="nav-tab" role="tab" aria-selected="false" data-tab="latency">3. Latency &amp; Percentiles</button>
+      <button class="nav-tab" role="tab" aria-selected="false" data-tab="categories">4. All 153 Categories</button>
+      <button class="nav-tab" role="tab" aria-selected="false" data-tab="repo">5. Repo &amp; Compute Bench</button>
+    </nav>
+
+    <!-- TAB 1: OVERVIEW -->
+    <section id="tab-overview" class="stack">
+      <div class="grid-2">
+        <div class="card">
+          <div class="section-head">
+            <div>
+              <h2>Compiler Pass Rate Comparison</h2>
+              <p class="muted">Official kotlinc 2.5.0 vs rustk3 (Before &amp; After) vs zigk3 baseline</p>
+            </div>
+          </div>
+          <div class="legend">
+            <span class="legend-item"><span class="swatch" style="background:var(--chart-2)"></span>kotlinc 2.5.0</span>
+            <span class="legend-item"><span class="swatch" style="background:var(--chart-1)"></span>rustk3 Fixed</span>
+            <span class="legend-item"><span class="swatch" style="background:var(--chart-4)"></span>rustk3 Before</span>
+            <span class="legend-item"><span class="swatch" style="background:var(--muted);opacity:0.5"></span>zigk3 Baseline</span>
+          </div>
+          <div id="chart-overview-bars" class="scroll-x"></div>
+        </div>
+
+        <div class="card">
+          <div class="section-head">
+            <div>
+              <h2>Compilation Pipeline Funnel</h2>
+              <p class="muted">Before vs After progression through rustk3 stages</p>
+            </div>
+            <div class="pill-group">
+              <button class="pill-btn" aria-pressed="true" data-funnel="all">All 6,208</button>
+              <button class="pill-btn" aria-pressed="false" data-funnel="core">Pure-Core 2,621</button>
+            </div>
+          </div>
+          <div class="legend">
+            <span class="legend-item"><span class="swatch" style="background:var(--chart-4)"></span>rustk3 Before</span>
+            <span class="legend-item"><span class="swatch" style="background:var(--chart-1)"></span>rustk3 Fixed</span>
+            <span class="legend-item"><span class="swatch" style="background:var(--chart-2)"></span>kotlinc 2.5.0 marker</span>
+          </div>
+          <div id="chart-funnel" class="scroll-x"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-head">
+          <div>
+            <h2>Exact Head-to-Head Overlap (All 6,208 Eligible Tests)</h2>
+            <p class="muted">rustk3 reaches 44.6% of kotlinc's standalone passes (51.1% on pure-core)</p>
+          </div>
+        </div>
+        <div class="overlap-bar">
+          <div class="overlap-seg bar-hover" style="width:39.40%;background:var(--success);color:#fff" data-tip="<strong>Passed by BOTH</strong><br>2,446 tests (39.40%) returned exact OK on OpenJDK 27 -Xverify:all.">2,446 (39.4%)</div>
+          <div class="overlap-seg bar-hover" style="width:52.00%;background:var(--chart-2);color:#fff" data-tip="<strong>Passed by kotlinc 2.5.0 ONLY</strong><br>3,228 tests (52.00%) — coroutines CPS, inline-class unboxing/mangling, kotlin.reflect, by-delegation, full stdlib.">3,228 (52.0%)</div>
+          <div class="overlap-seg bar-hover" style="width:1.39%;background:var(--chart-1);color:#fff" data-tip="<strong>Passed by rustk3 ONLY</strong><br>86 tests (1.39%) — unused import helpers.* rejected by standalone kotlinc; rustk3 runs box() directly."></div>
+          <div class="overlap-seg bar-hover" style="width:7.21%;background:var(--content);color:var(--muted)" data-tip="<strong>Failed by BOTH</strong><br>448 tests (7.21%) — require JetBrains internal helpers/CoroutineUtil.kt or Kotlin 2.5 preview flags.">448</div>
+        </div>
+        <div class="grid-4">
+          <div class="subcard">
+            <div style="font-weight:700;font-size:12.5px"><span class="swatch" style="background:var(--success);margin-right:6px"></span>Both Passed: 2,446</div>
+            <p class="muted">Exact <code>"OK"</code> output on OpenJDK 27 <code>-Xverify:all</code> with zero fallback.</p>
+          </div>
+          <div class="subcard">
+            <div style="font-weight:700;font-size:12.5px"><span class="swatch" style="background:var(--chart-2);margin-right:6px"></span>kotlinc Only: 3,228</div>
+            <p class="muted">Remaining gaps: CPS coroutines, inline-class unboxing, <code>by</code> delegates, full reflection/stdlib.</p>
+          </div>
+          <div class="subcard">
+            <div style="font-weight:700;font-size:12.5px"><span class="swatch" style="background:var(--chart-1);margin-right:6px"></span>rustk3 Only: 86</div>
+            <p class="muted">Unused <code>import helpers.*</code> rejected by standalone kotlinc; rustk3 still runs <code>box()</code>.</p>
+          </div>
+          <div class="subcard">
+            <div style="font-weight:700;font-size:12.5px"><span class="swatch" style="background:var(--bg);border:1px solid var(--border);margin-right:6px"></span>Both Failed: 448</div>
+            <p class="muted">Require JetBrains internal <code>helpers/CoroutineUtil.kt</code> (434) or preview compiler flags (87).</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: FAILURES -->
+    <section id="tab-failures" class="stack hidden">
+      <div class="grid-2">
+        <div class="card">
+          <div class="section-head">
+            <div>
+              <h2>rustk3 Outcome Breakdown</h2>
+              <p class="muted">Hover slices to inspect counts and root causes</p>
+            </div>
+            <div class="pill-group">
+              <button class="pill-btn" aria-pressed="true" data-failscope="all">All 6,208</button>
+              <button class="pill-btn" aria-pressed="false" data-failscope="core">Pure-Core 2,621</button>
+            </div>
+          </div>
+          <div class="donut-wrap">
+            <div id="chart-donut"></div>
+            <div id="donut-legend" class="donut-legend"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="section-head">
+            <div>
+              <h2>Compiler Failure Collapse (Before &rarr; After)</h2>
+              <p class="muted">Parse fails -96.7%, VerifyErrors -80.4%, Compiler crashes -100%</p>
+            </div>
+          </div>
+          <div id="chart-failure-delta" class="scroll-x"></div>
+          <div class="note-box">
+            <strong>Why did runtime buckets rise?</strong> 3,156 previously unparseable tests now parse and emit verified JVM bytecode (2.07&times; more tests reaching execution), moving out of <code>parse_fail</code> into <code>pass_ok</code> (+2,049) or deeper stdlib/semantic runtime checks.
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-head"><h2>Complete Failure Bucket Table (All 6,208 Official Box Tests)</h2></div>
+        <div class="scroll-x">
+          <table>
+            <thead>
+              <tr>
+                <th>Outcome Bucket</th>
+                <th class="tr-num">rustk3 Before</th>
+                <th class="tr-num">rustk3 After</th>
+                <th class="tr-num">Delta</th>
+                <th class="tr-num">kotlinc 2.5.0</th>
+                <th>Root Cause / Notes</th>
+              </tr>
+            </thead>
+            <tbody id="failure-table-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: LATENCY -->
+    <section id="tab-latency" class="stack hidden">
+      <div class="grid-2">
+        <div class="card">
+          <div class="section-head">
+            <div>
+              <h2>Compile Latency Distribution (6,208 Tests)</h2>
+              <p class="muted">100% of rustk3 builds finish &lt;100ms; 99.6% of warm kotlinc builds take &gt;100ms</p>
+            </div>
+          </div>
+          <div class="legend">
+            <span class="legend-item"><span class="swatch" style="background:var(--chart-1)"></span>rustk3 Fixed (cold CLI)</span>
+            <span class="legend-item"><span class="swatch" style="background:var(--chart-2)"></span>kotlinc 2.5.0 (warm in-JVM)</span>
+          </div>
+          <div id="chart-hist-full" class="scroll-x"></div>
+        </div>
+
+        <div class="card">
+          <div class="section-head">
+            <div>
+              <h2>Empirical Percentiles (p5 &ndash; p99)</h2>
+              <p class="muted">Measured across all 6,208 official compilations</p>
+            </div>
+            <div class="pill-group">
+              <button class="pill-btn" aria-pressed="true" data-scale="log">Log Scale</button>
+              <button class="pill-btn" aria-pressed="false" data-scale="linear">Linear</button>
+            </div>
+          </div>
+          <div id="chart-percentiles" class="scroll-x"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-head">
+          <h2>Exact Compile Timing Breakdown (ms)</h2>
+          <span class="muted">Wall clock: rustk3 <strong style="color:var(--fg)">266.0 s</strong> (12 cold workers) vs kotlinc <strong style="color:var(--fg)">877.9 s</strong> (8 warm JVMs)</span>
+        </div>
+        <div class="scroll-x">
+          <table>
+            <thead>
+              <tr>
+                <th>Compiler</th>
+                <th class="tr-num">p5</th>
+                <th class="tr-num">p10</th>
+                <th class="tr-num">p25</th>
+                <th class="tr-num">p50 (Median)</th>
+                <th class="tr-num">Mean</th>
+                <th class="tr-num">p75</th>
+                <th class="tr-num">p90</th>
+                <th class="tr-num">p95</th>
+                <th class="tr-num">p99</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td style="font-weight:700;color:var(--chart-1)">rustk3 Fixed (cold CLI)</td>
+                <td class="tr-num">4.81</td><td class="tr-num">5.84</td><td class="tr-num">7.95</td>
+                <td class="tr-num" style="font-weight:700">11.28</td><td class="tr-num">12.76</td>
+                <td class="tr-num">15.76</td><td class="tr-num">21.11</td><td class="tr-num">25.46</td><td class="tr-num">37.25</td>
+              </tr>
+              <tr>
+                <td style="font-weight:700;color:var(--chart-2)">kotlinc 2.5.0 (warm JVM)</td>
+                <td class="tr-num">465.51</td><td class="tr-num">532.84</td><td class="tr-num">654.87</td>
+                <td class="tr-num" style="font-weight:700">849.51</td><td class="tr-num">1,122.75</td>
+                <td class="tr-num">1,281.70</td><td class="tr-num">1,862.94</td><td class="tr-num">2,387.54</td><td class="tr-num">4,387.06</td>
+              </tr>
+              <tr class="row-highlight" style="color:var(--success)">
+                <td>Speedup (rustk3 vs warm kotlinc)</td>
+                <td class="tr-num">96.8&times;</td><td class="tr-num">91.2&times;</td><td class="tr-num">82.4&times;</td>
+                <td class="tr-num">75.3&times;</td><td class="tr-num">88.0&times;</td>
+                <td class="tr-num">81.3&times;</td><td class="tr-num">88.2&times;</td><td class="tr-num">93.8&times;</td><td class="tr-num">117.8&times;</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: ALL 153 CATEGORIES -->
+    <section id="tab-categories" class="stack hidden">
+      <div class="card">
+        <div class="section-head">
+          <div>
+            <h2>All 153 Official JetBrains Feature Categories</h2>
+            <p class="muted">138 / 153 categories now have &ge;1 native pass (up from 90)</p>
+          </div>
+          <div class="controls">
+            <input id="cat-search" class="input-ctrl" type="text" placeholder="Search category..." style="width:200px" />
+            <select id="cat-sort" class="input-ctrl">
+              <option value="total">Sort: Most Tests</option>
+              <option value="r3">Sort: Most rustk3 Passes</option>
+              <option value="pct">Sort: Highest rustk3 %</option>
+              <option value="gap">Sort: Largest Gap to kotlinc</option>
+              <option value="name">Sort: A &ndash; Z</option>
+            </select>
+          </div>
+        </div>
+        <div class="section-head" style="margin-bottom:10px">
+          <div class="pill-group">
+            <button class="pill-btn" aria-pressed="true" data-catfilter="top25">Top 25 by Volume</button>
+            <button class="pill-btn" aria-pressed="false" data-catfilter="high">Strong (&ge; 50%)</button>
+            <button class="pill-btn" aria-pressed="false" data-catfilter="gaps">Gaps (&lt; 25%)</button>
+            <button class="pill-btn" aria-pressed="false" data-catfilter="perfect">100% Pass</button>
+            <button class="pill-btn" aria-pressed="false" data-catfilter="all">All 153</button>
+          </div>
+          <span id="cat-count-badge" class="muted"></span>
+        </div>
+        <div class="legend" style="padding-top:8px;border-top:1px solid var(--card-border)">
+          <span class="legend-item"><span class="swatch" style="background:var(--chart-1)"></span>rustk3 Fixed Pass %</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--chart-2);opacity:0.4"></span>Official kotlinc 2.5.0 Pass %</span>
+        </div>
+        <div id="cat-list"></div>
+      </div>
+    </section>
+
+    <!-- TAB 5: REPO & COMPUTE -->
+    <section id="tab-repo" class="stack hidden">
+      <div class="grid-2">
+        <div class="card">
+          <div class="section-head">
+            <div>
+              <h2>Standalone Examples Compile Speedup</h2>
+              <p class="muted">Cold CLI: rustk3 --fast (2.36&ndash;3.34 ms) vs kotlinc 2.5.0 (5,011&ndash;6,711 ms)</p>
+            </div>
+          </div>
+          <div id="chart-examples" class="scroll-x"></div>
+        </div>
+
+        <div class="card">
+          <div class="section-head">
+            <div>
+              <h2>Compute Benchmark Runtime (<code>compute_benchmark.kt</code>)</h2>
+              <p class="muted">5 / 5 exact checksums verified &middot; Compile: 3.34 ms vs 6,711.1 ms (2,009.6&times;)</p>
+            </div>
+          </div>
+          <div class="legend">
+            <span class="legend-item"><span class="swatch" style="background:var(--chart-1)"></span>rustk3 --fast median (ms)</span>
+            <span class="legend-item"><span class="swatch" style="background:var(--chart-2)"></span>kotlinc 2.5.0 median (ms)</span>
+          </div>
+          <div id="chart-compute" class="scroll-x"></div>
+        </div>
+      </div>
+
+      <div class="grid-3">
+        <div class="card">
+          <div class="section-head"><h2>Verified Repository Artifacts &amp; JAR Footprint</h2></div>
+          <div class="scroll-x">
+            <table>
+              <thead>
+                <tr>
+                  <th>File</th>
+                  <th class="tr-num">kotlinc</th>
+                  <th class="tr-num">rustk3 --fast</th>
+                  <th class="tr-num">Speedup</th>
+                  <th class="tr-num">JAR Size</th>
+                  <th class="tr-num">Output</th>
+                </tr>
+              </thead>
+              <tbody id="repo-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="section-head"><h2>Workspace &amp; Checksum Verification</h2></div>
+          <div class="stack" style="gap:10px">
+            <div class="subcard">
+              <div style="display:flex;justify-content:space-between;font-weight:700;font-size:12.5px"><span>cargo test (rustk3)</span><span style="color:var(--success)">29 / 29 PASS</span></div>
+              <p class="muted">Release fat-LTO build with 0 warnings.</p>
+            </div>
+            <div class="subcard">
+              <div style="display:flex;justify-content:space-between;font-weight:700;font-size:12.5px"><span>examples/06 run &amp; test</span><span style="color:var(--success)">PASS</span></div>
+              <p class="muted">JSON payload &amp; unit tests (<code>1 passed, 0 failed</code>).</p>
+            </div>
+            <div class="subcard">
+              <div style="display:flex;justify-content:space-between;font-weight:700;font-size:12.5px"><span>Compute Checksums</span><span style="color:var(--success)">5 / 5 EXACT</span></div>
+              <div style="font-family:monospace;font-size:11.5px;color:var(--muted);margin-top:6px;line-height:1.55">
+                <div>alu: 850514577:3659208163</div>
+                <div>memory: 3257893589:564826105</div>
+                <div>sieve: 348513:838596693108</div>
+                <div>matrix: 398131200</div>
+                <div>fractal: 58365:12353477</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <span>Source: <code>fix_summary.md</code> &middot; Official <code>JetBrains/kotlin</code> <code>master @ 4d6b8c789063</code></span>
+      <span>OpenJDK 27.0.1.1+4 <code>-Xverify:all</code> &middot; 100% offline self-contained report</span>
+    </footer>
+  </div>
+
+  <div id="tooltip"></div>
+
+  <script>
+    const ALL_CATS = [["ranges",811,331,811,809],["inlineClasses",715,314,711,715],["coroutines",450,40,93,450],["callableReference",276,63,253,268],["inference",214,168,153,211],["controlStructures",184,99,184,183],["bridges",136,77,136,136],["delegatedProperty",135,14,134,135],["classes",119,60,119,119],["properties",107,56,107,107],["when",102,82,102,102],["functions",101,42,99,97],["closures",101,31,99,101],["objects",99,30,97,99],["enum",99,25,98,99],["primitiveTypes",98,80,98,98],["contextParameters",97,18,91,83],["arrays",96,34,96,96],["defaultArguments",75,26,74,75],["companionBlocksAndExtensions",71,3,66,71],["multiDecl",69,7,69,66],["regressions",68,42,68,66],["diagnostics",59,3,35,35],["extensionFunctions",55,7,52,48],["dataClasses",53,40,53,53],["casts",51,28,51,51],["innerNested",50,19,50,50],["versionOverloads",45,21,45,45],["unsignedTypes",43,16,43,43],["localClasses",42,13,41,42],["evaluate",41,16,41,41],["reflection",41,4,40,41],["strings",40,22,40,40],["annotations",40,12,40,40],["funInterface",40,12,39,40],["super",40,11,39,38],["basics",38,18,38,38],["ieee754",37,18,37,37],["smartCasts",37,18,36,36],["function",36,25,36,36],["delegation",36,4,36,35],["operatorConventions",34,4,34,34],["traits",32,15,32,32],["fullValueClasses",30,11,28,30],["extensionProperties",30,4,30,27],["boxingOptimization",28,20,28,28],["secondaryConstructors",28,7,28,27],["try",26,22,26,26],["increment",26,6,26,26],["fp",25,14,25,25],["ir",25,12,25,25],["typealias",25,11,25,25],["specialBuiltins",25,4,25,25],["inline",23,13,23,21],["finally",23,12,23,23],["intrinsics",23,6,23,22],["binaryOp",22,12,22,22],["fir",22,11,21,22],["wasmStringSwitch",20,20,20,20],["boxing",20,16,20,20],["controlflow",20,12,20,20],["sam",20,7,19,20],["platformTypes",19,16,19,19],["lambda",19,13,19,19],["bce",18,17,18,18],["lazyCodegen",18,15,18,16],["safeCall",18,7,18,16],["contracts",18,6,17,18],["suspendConversion",17,13,15,17],["vararg",17,5,16,15],["escapeAnalysis",16,16,16,16],["initializers",16,9,16,16],["directInvokeOptimization",16,7,16,16],["unit",15,11,15,15],["argumentOrder",15,0,15,14],["jsAstOptimizations",14,14,14,14],["strictEquals",14,7,0,14],["branching",12,11,12,12],["elvis",12,10,12,12],["arithmetic",12,7,12,12],["constants",12,7,12,12],["privateConstructors",11,10,11,11],["classDelegation",11,5,11,11],["lateinit",11,4,11,11],["innerClass",11,1,11,9],["nameBasedDestructuring",11,1,11,5],["richErrors",11,1,0,1],["collectionLiterals",11,0,10,11],["localClass",10,5,10,10],["lower",10,2,10,10],["volatile",9,8,9,9],["object",9,7,9,9],["package",9,6,9,9],["exceptions",8,8,8,8],["fakeOverride",8,7,8,8],["statics",8,3,8,8],["destructuringDeclInLambdaParam",8,1,8,8],["labels",8,1,8,7],["typeMapping",7,5,7,7],["inlineArgsInPlace",7,3,7,7],["builtinStubMethods",7,1,7,7],["propertyCallableReference",7,1,7,7],["collections",6,4,6,6],["devirtualization",6,3,6,6],["typeInfo",6,2,6,6],["classLiteral",6,1,5,6],["interfaceCallsNCasts",5,3,5,5],["sealed",5,3,5,5],["javaInterop",5,2,5,5],["mangling",5,2,5,5],["reified",5,2,5,5],["jdk",5,1,5,5],["syntheticAccessors",5,1,5,5],["unitConversion",5,1,5,5],["deadCodeElimination",4,4,4,4],["unaryOp",4,4,4,4],["exclExcl",4,3,4,4],["inlineClass",4,3,4,4],["mixedNamedPosition",4,2,4,2],["cycles",3,3,3,3],["dataObjects",3,2,3,3],["fieldRename",3,2,3,3],["nothingValue",3,2,3,3],["ktype",3,0,3,3],["objectExpression",3,0,3,3],["checkcastOptimization",2,2,2,2],["dataflow",2,2,2,2],["instructions",2,2,2,2],["literals",2,2,2,2],["topLevelPrivate",2,2,2,2],["underscoredTypeArguments",2,2,2,2],["inlineEvaluationOrder",2,1,2,2],["inlineSizeReduction",2,1,2,2],["nonLocalReturns",2,1,2,2],["nullCheckOptimization",2,1,2,2],["assert",2,0,0,2],["invokedynamic",2,0,2,1],["private",2,0,2,2],["toArray",2,0,2,2],["compatibility",1,1,1,1],["correctFrontendCode",1,1,1,1],["multiplatform",1,1,1,1],["propertyAccess",1,1,1,1],["returnInExpressionBody",1,1,1,1],["stringTrim",1,1,1,1],["typeErasure",1,1,1,1],["companion",1,0,1,1],["jvm8",1,0,1,1],["kclass",1,0,1,1],["localEscapeAnalysis",1,0,1,1],["objectIntrinsics",1,0,1,1],["optimizations",1,0,1,1],["trailingComma",1,0,1,1]];
+
+    const FAILURE_BUCKETS = [
+      { key: 'pass_ok', label: 'pass_ok (Full PASS)', before: 483, after: 2532, core: 1297, k2: '5,674 (91.4%)', color: 'var(--success)', note: 'Native parse + JVM bytecode + OpenJDK 27 -Xverify:all returned "OK"' },
+      { key: 'wrong_output', label: 'wrong_output', before: 326, after: 1439, core: 595, k2: '5 (0.1%)', color: 'var(--chart-3)', note: 'Verified & exited 0, but returned Fail/null (coroutines CPS, inline unboxing, stdlib)' },
+      { key: 'runtime_npe', label: 'runtime_npe', before: 366, after: 730, core: 236, k2: 'in runtime', color: 'var(--chart-4)', note: 'Unimplemented stdlib/reflection call returning ACONST_NULL fallback' },
+      { key: 'runtime_assertion_error', label: 'runtime_assertion_error', before: null, after: 547, core: 24, k2: 'in runtime', color: 'var(--warning)', note: 'Explicit assertEquals/assertTrue failure inside test body' },
+      { key: 'jvm_verify_error', label: 'jvm_verify_error', before: 1344, after: 263, core: 141, k2: '0 (0.0%)', color: 'var(--error)', note: 'Down 80.4%! Remaining: nested try/finally paths, inline-class boxing mismatches' },
+      { key: 'runtime_class_cast', label: 'runtime_class_cast', before: 26, after: 193, core: 85, k2: 'in runtime', color: 'var(--chart-5)', note: 'Generic erasure / multi-arg lambda unboxing casts' },
+      { key: 'runtime_exception', label: 'runtime_exception', before: 14, after: 149, core: 68, k2: '8 (0.1%)', color: 'var(--chart-6)', note: 'Uncaught exceptions or AbstractMethodError on complex fake-override diamonds' },
+      { key: 'jvm_class_format_error', label: 'jvm_class_format_error', before: 95, after: 138, core: 60, k2: '0 (0.0%)', color: 'var(--chart-2)', note: 'Erased duplicate overloads / SAM interfaces (2.07x more files reach JVM)' },
+      { key: 'parse_fail', label: 'parse_fail', before: 3264, after: 108, core: 61, k2: '—', color: 'var(--muted)', note: 'Down 96.7%! Only niche Kotlin 2.5 preview syntax edge cases remain' },
+      { key: 'runtime_timeout', label: 'runtime_timeout', before: 7, after: 48, core: 2, k2: '0 (0.0%)', color: 'var(--chart-1)', note: 'Coroutine/state-machine loops or complex labeled-break-through-finally' },
+      { key: 'jvm_linkage_error', label: 'jvm_linkage_error', before: 271, after: 33, core: 25, k2: '0 (0.0%)', color: 'var(--accent)', note: 'Down 87.8%! Unlinked kotlin.* / reflection classes in --fast mode' },
+      { key: 'runtime_stackoverflow', label: 'runtime_stackoverflow', before: 7, after: 28, core: 27, k2: '0 (0.0%)', color: 'var(--error)', note: '@tailrec functions not yet lowered into iterative loops' },
+      { key: 'build_fail', label: 'build_fail (Crashes)', before: 5, after: 0, core: 0, k2: '521 compile_fail', color: 'var(--success)', note: '100% eliminated in rustk3! kotlinc: 434 missing CoroutineUtil.kt + 87 preview flags' }
+    ];
+
+    const EXAMPLES = [
+      { name: '01_hello_world', k2ms: 5011.8, r3ms: 2.64, speedup: 1895.4, k2kb: 5742.2, r3kb: 0.91 },
+      { name: '02_control_flow', k2ms: 5240.0, r3ms: 2.36, speedup: 2217.4, k2kb: 5742.7, r3kb: 1.61 },
+      { name: '03_classes_interfaces', k2ms: 5371.8, r3ms: 2.36, speedup: 2277.2, k2kb: 5744.5, r3kb: 2.87 },
+      { name: '04_lambdas_colls', k2ms: 5402.5, r3ms: 2.42, speedup: 2233.4, k2kb: 5743.6, r3kb: 2.46 },
+      { name: '05_coroutines', k2ms: 5056.3, r3ms: 2.58, speedup: 1963.1, k2kb: 5742.4, r3kb: 0.91 },
+      { name: 'samples/hello.kt', k2ms: 5209.8, r3ms: 2.65, speedup: 1963.1, k2kb: 5742.3, r3kb: 0.87 },
+      { name: 'compute_benchmark.kt', k2ms: 6711.1, r3ms: 3.34, speedup: 2009.6, k2kb: 5750.8, r3kb: 11.13 }
+    ];
+
+    const COMPUTE = [
+      { name: 'alu', k2: 83.88, r3: 85.17, cs: '850514577:3659208163' },
+      { name: 'memory', k2: 116.42, r3: 121.42, cs: '3257893589:564826105' },
+      { name: 'sieve', k2: 40.55, r3: 41.98, cs: '348513:838596693108' },
+      { name: 'matrix', k2: 17.05, r3: 17.63, cs: '398131200' },
+      { name: 'fractal', k2: 56.38, r3: 230.68, cs: '58365:12353477' },
+      { name: 'Total', k2: 371.86, r3: 585.40, cs: '5 / 5 exact match' }
+    ];
+
+    // Theme toggle
+    const themeBtn = document.getElementById('theme-toggle');
+    themeBtn.addEventListener('click', () => {
+      const root = document.documentElement;
+      const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      themeBtn.textContent = next === 'dark' ? 'Light Mode' : 'Dark Mode';
+    });
+
+    // Tooltip
+    const tooltip = document.getElementById('tooltip');
+    function showTip(evt, html) { tooltip.innerHTML = html; tooltip.style.opacity = '1'; moveTip(evt); }
+    function moveTip(evt) {
+      const pad = 14, w = tooltip.offsetWidth || 200, h = tooltip.offsetHeight || 56;
+      let x = evt.clientX + pad, y = evt.clientY - h - 10;
+      if (x + w > window.innerWidth - 10) x = Math.max(10, evt.clientX - w - pad);
+      if (y < 10) y = evt.clientY + pad;
+      tooltip.style.left = x + 'px'; tooltip.style.top = y + 'px';
+    }
+    function hideTip() { tooltip.style.opacity = '0'; }
+    function attachTips(root) {
+      root.querySelectorAll('[data-tip]').forEach(el => {
+        el.addEventListener('mouseenter', e => showTip(e, el.getAttribute('data-tip')));
+        el.addEventListener('mousemove', moveTip);
+        el.addEventListener('mouseleave', hideTip);
+      });
+    }
+
+    function renderOverviewBars() {
+      const rows = [
+        { lbl: 'All Box (6,208)', k2: 91.40, r3a: 40.79, r3b: 7.78, zig: 3.85 },
+        { lbl: 'Pure-Core (2,621)', k2: 96.83, r3a: 49.48, r3b: 7.44, zig: 4.69 },
+        { lbl: 'Lex & Parse', k2: null, r3a: 98.26, r3b: 47.42, zig: 26.05 },
+        { lbl: 'FIR Check (0 err)', k2: null, r3a: 36.08, r3b: 18.65, zig: 8.05 },
+        { lbl: 'PSI Valid (460)', k2: null, r3a: 86.96, r3b: 43.70, zig: 23.26 },
+        { lbl: 'Categories (/153)', k2: 98.04, r3a: 90.20, r3b: 58.82, zig: 48.37 }
+      ];
+      const W = 540, H = 310, padL = 128, padR = 48, padT = 8, padB = 26;
+      const plotW = W - padL - padR, plotH = H - padT - padB, rowH = plotH / rows.length;
+      let svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;min-width:420px;height:auto;display:block">`;
+      [0, 25, 50, 75, 100].forEach(p => {
+        const x = padL + (p / 100) * plotW;
+        svg += `<line x1="${x}" y1="${padT}" x2="${x}" y2="${padT + plotH}" stroke="var(--card-border)" stroke-dasharray="${p ? '3,3' : ''}"/>`;
+        svg += `<text x="${x}" y="${H - 6}" text-anchor="middle" fill="var(--muted)" font-size="12">${p}%</text>`;
+      });
+      rows.forEach((r, i) => {
+        const y0 = padT + i * rowH + 4;
+        const series = [];
+        if (r.k2 !== null) series.push({ n: 'kotlinc 2.5.0', v: r.k2, c: 'var(--chart-2)', op: 1 });
+        series.push({ n: 'rustk3 Fixed', v: r.r3a, c: 'var(--chart-1)', op: 1 });
+        series.push({ n: 'rustk3 Before', v: r.r3b, c: 'var(--chart-4)', op: 0.9 });
+        series.push({ n: 'zigk3 Baseline', v: r.zig, c: 'var(--muted)', op: 0.45 });
+        const bh = Math.min(9, (rowH - 12) / series.length);
+        const totH = series.length * (bh + 2) - 2;
+        const sy = y0 + ((rowH - 8) - totH) / 2;
+        svg += `<text x="${padL - 8}" y="${sy + totH / 2 + 4}" text-anchor="end" fill="var(--fg)" font-size="12" font-weight="500">${r.lbl}</text>`;
+        series.forEach((s, j) => {
+          const y = sy + j * (bh + 2), w = Math.max(2, (s.v / 100) * plotW);
+          const tip = `<strong>${r.lbl}</strong><br>${s.n}: <strong>${s.v.toFixed(2)}%</strong>`;
+          svg += `<rect class="bar-hover" style="cursor:pointer" x="${padL}" y="${y}" width="${w}" height="${bh}" rx="2.5" fill="${s.c}" fill-opacity="${s.op}" data-tip="${tip.replace(/"/g, '&quot;')}"/>`;
+          if (s.n === 'rustk3 Fixed') {
+            svg += `<text x="${padL + w + 5}" y="${y + bh - 0.5}" fill="var(--fg)" font-size="12" font-weight="600">${s.v.toFixed(1)}%</text>`;
+          }
+        });
+      });
+      svg += `</svg>`;
+      const el = document.getElementById('chart-overview-bars');
+      el.innerHTML = svg;
+      attachTips(el);
+    }
+
+    function renderFunnel(mode) {
+      const total = mode === 'all' ? 6208 : 2621;
+      const stages = mode === 'all' ? [
+        { lbl: '1. Lex & Parse', before: 2944, after: 6100, k2: null },
+        { lbl: '2. Direct JVM Emit', before: 2939, after: 6100, k2: 5687 },
+        { lbl: '3. K2 FIR (0 err)', before: 1158, after: 2240, k2: null },
+        { lbl: '4. -Xverify:all OK', before: 483, after: 2532, k2: 5674 }
+      ] : [
+        { lbl: '1. Lex & Parse', before: 1480, after: 2560, k2: null },
+        { lbl: '2. Direct JVM Emit', before: 1479, after: 2560, k2: 2540 },
+        { lbl: '3. K2 FIR (0 err)', before: 922, after: 1532, k2: null },
+        { lbl: '4. -Xverify:all OK', before: 195, after: 1297, k2: 2538 }
+      ];
+      const W = 540, H = 310, padL = 132, padR = 64, padT = 16, padB = 26;
+      const plotW = W - padL - padR, plotH = H - padT - padB, rowH = plotH / stages.length;
+      let svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;min-width:420px;height:auto;display:block">`;
+      [0, 25, 50, 75, 100].forEach(p => {
+        const x = padL + (p / 100) * plotW;
+        svg += `<line x1="${x}" y1="${padT}" x2="${x}" y2="${padT + plotH}" stroke="var(--card-border)" stroke-dasharray="${p ? '3,3' : ''}"/>`;
+        svg += `<text x="${x}" y="${H - 6}" text-anchor="middle" fill="var(--muted)" font-size="12">${p}%</text>`;
+      });
+      stages.forEach((st, i) => {
+        const yMid = padT + i * rowH + rowH / 2;
+        const bp = (st.before / total) * 100, ap = (st.after / total) * 100;
+        const wB = Math.max(3, (bp / 100) * plotW), wA = Math.max(3, (ap / 100) * plotW);
+        svg += `<text x="${padL - 8}" y="${yMid + 4}" text-anchor="end" fill="var(--fg)" font-size="12" font-weight="500">${st.lbl}</text>`;
+        const tipB = `<strong>${st.lbl} (Before)</strong><br>${st.before.toLocaleString()} / ${total.toLocaleString()} (${bp.toFixed(2)}%)`;
+        svg += `<rect class="bar-hover" style="cursor:pointer" x="${padL}" y="${yMid - 18}" width="${wB}" height="14" rx="3" fill="var(--chart-4)" fill-opacity="0.85" data-tip="${tipB.replace(/"/g, '&quot;')}"/>`;
+        svg += `<text x="${padL + wB + 5}" y="${yMid - 7}" fill="var(--muted)" font-size="12">${bp.toFixed(1)}%</text>`;
+        const tipA = `<strong>${st.lbl} (rustk3 Fixed)</strong><br>${st.after.toLocaleString()} / ${total.toLocaleString()} (${ap.toFixed(2)}%)<br>Gain: +${(st.after - st.before).toLocaleString()}`;
+        svg += `<rect class="bar-hover" style="cursor:pointer" x="${padL}" y="${yMid + 1}" width="${wA}" height="18" rx="3" fill="var(--chart-1)" data-tip="${tipA.replace(/"/g, '&quot;')}"/>`;
+        svg += `<text x="${padL + wA + 5}" y="${yMid + 14}" fill="var(--fg)" font-size="12" font-weight="700">${ap.toFixed(1)}%</text>`;
+        if (st.k2 !== null) {
+          const kp = (st.k2 / total) * 100, kx = padL + (kp / 100) * plotW;
+          const tipK = `<strong>${st.lbl} (Official kotlinc 2.5.0)</strong><br>${st.k2.toLocaleString()} / ${total.toLocaleString()} (${kp.toFixed(2)}%)`;
+          svg += `<line class="bar-hover" style="cursor:pointer" x1="${kx}" y1="${yMid - 20}" x2="${kx}" y2="${yMid + 22}" stroke="var(--chart-2)" stroke-width="3" data-tip="${tipK.replace(/"/g, '&quot;')}"/>`;
+        }
+      });
+      svg += `</svg>`;
+      const el = document.getElementById('chart-funnel');
+      el.innerHTML = svg;
+      attachTips(el);
+    }
+
+    function renderDonut(scope) {
+      const total = scope === 'all' ? 6208 : 2621;
+      const items = FAILURE_BUCKETS.filter(b => (scope === 'all' ? b.after : b.core) > 0)
+        .map(b => ({ ...b, val: scope === 'all' ? b.after : b.core }))
+        .sort((a, b) => b.val - a.val);
+      const size = 220, cx = 110, cy = 110, r = 82, inner = 52;
+      let startAngle = -Math.PI / 2;
+      let svg = `<svg viewBox="0 0 ${size} ${size}" width="220" height="220" style="display:block">`;
+      items.forEach(item => {
+        const angle = (item.val / total) * Math.PI * 2, endAngle = startAngle + angle, large = angle > Math.PI ? 1 : 0;
+        const x1 = cx + r * Math.cos(startAngle), y1 = cy + r * Math.sin(startAngle);
+        const x2 = cx + r * Math.cos(endAngle), y2 = cy + r * Math.sin(endAngle);
+        const ix1 = cx + inner * Math.cos(endAngle), iy1 = cy + inner * Math.sin(endAngle);
+        const ix2 = cx + inner * Math.cos(startAngle), iy2 = cy + inner * Math.sin(startAngle);
+        const d = `M ${x1} ${y1} A ${r} ${r} 0 ${large} 1 ${x2} ${y2} L ${ix1} ${iy1} A ${inner} ${inner} 0 ${large} 0 ${ix2} ${iy2} Z`;
+        const pct = ((item.val / total) * 100).toFixed(2);
+        const tip = `<strong>${item.label}</strong><br>${item.val.toLocaleString()} / ${total.toLocaleString()} (${pct}%)<br>${item.note}`;
+        svg += `<path class="bar-hover" style="cursor:pointer" d="${d}" fill="${item.color}" stroke="var(--card)" stroke-width="1.5" data-tip="${tip.replace(/"/g, '&quot;')}"/>`;
+        startAngle = endAngle;
+      });
+      const passVal = scope === 'all' ? 2532 : 1297;
+      svg += `<text x="${cx}" y="${cy - 4}" text-anchor="middle" fill="var(--fg)" font-size="20" font-weight="700">${((passVal / total) * 100).toFixed(1)}%</text>`;
+      svg += `<text x="${cx}" y="${cy + 14}" text-anchor="middle" fill="var(--muted)" font-size="12">PASS OK</text></svg>`;
+      const donutEl = document.getElementById('chart-donut');
+      donutEl.innerHTML = svg;
+      attachTips(donutEl);
+      document.getElementById('donut-legend').innerHTML = items.slice(0, 9).map(it => {
+        const pct = ((it.val / total) * 100).toFixed(1);
+        return `<div class="donut-row">
+          <span style="display:inline-flex;align-items:center;gap:8px;overflow:hidden"><span class="swatch" style="background:${it.color}"></span><code style="overflow:hidden;text-overflow:ellipsis">${it.key}</code></span>
+          <span style="font-variant-numeric:tabular-nums;font-weight:600;white-space:nowrap">${it.val.toLocaleString()} <span style="color:var(--muted);font-weight:400">(${pct}%)</span></span>
+        </div>`;
+      }).join('');
+    }
+
+    function renderFailureDelta() {
+      const pairs = [
+        { lbl: 'parse_fail', before: 3264, after: 108, delta: '-96.7%' },
+        { lbl: 'jvm_verify_error', before: 1344, after: 263, delta: '-80.4%' },
+        { lbl: 'jvm_linkage_error', before: 271, after: 33, delta: '-87.8%' },
+        { lbl: 'build_fail (crash)', before: 5, after: 0, delta: '-100%' }
+      ];
+      const W = 520, H = 220, padL = 134, padR = 72, padT = 12, padB = 26;
+      const plotW = W - padL - padR, plotH = H - padT - padB, rowH = plotH / pairs.length, maxV = 3400;
+      let svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;min-width:400px;height:auto;display:block">`;
+      [0, 1000, 2000, 3000].forEach(v => {
+        const x = padL + (v / maxV) * plotW;
+        svg += `<line x1="${x}" y1="${padT}" x2="${x}" y2="${padT + plotH}" stroke="var(--card-border)" stroke-dasharray="${v ? '3,3' : ''}"/>`;
+        svg += `<text x="${x}" y="${H - 6}" text-anchor="middle" fill="var(--muted)" font-size="12">${v}</text>`;
+      });
+      pairs.forEach((p, i) => {
+        const y0 = padT + i * rowH + 6;
+        const w1 = Math.max(p.before > 0 ? 5 : 0, (p.before / maxV) * plotW);
+        const w2 = Math.max(p.after > 0 ? 4 : 0, (p.after / maxV) * plotW);
+        svg += `<text x="${padL - 8}" y="${y0 + 18}" text-anchor="end" fill="var(--fg)" font-size="12" font-family="monospace">${p.lbl}</text>`;
+        const tip = `<strong>${p.lbl}</strong><br>Before: ${p.before.toLocaleString()} &rarr; After: <strong>${p.after.toLocaleString()}</strong> (${p.delta})`;
+        svg += `<rect class="bar-hover" style="cursor:pointer" x="${padL}" y="${y0 + 2}" width="${w1}" height="12" rx="3" fill="var(--error)" fill-opacity="0.45" data-tip="${tip.replace(/"/g, '&quot;')}"/>`;
+        svg += `<rect class="bar-hover" style="cursor:pointer" x="${padL}" y="${y0 + 16}" width="${w2}" height="12" rx="3" fill="var(--success)" data-tip="${tip.replace(/"/g, '&quot;')}"/>`;
+        svg += `<text x="${padL + Math.max(w1, w2) + 6}" y="${y0 + 25}" fill="var(--success)" font-size="12" font-weight="700">${p.delta}</text>`;
+      });
+      svg += `</svg>`;
+      const el = document.getElementById('chart-failure-delta');
+      el.innerHTML = svg;
+      attachTips(el);
+    }
+
+    function renderFailureTable() {
+      document.getElementById('failure-table-body').innerHTML = FAILURE_BUCKETS.map(b => {
+        const diff = b.before === null ? '—' : (b.after - b.before);
+        const diffStr = diff === '—' ? '—' : (diff > 0 ? `+${diff.toLocaleString()}` : diff.toLocaleString());
+        const good = (b.key === 'pass_ok' && diff > 0) || (b.key !== 'pass_ok' && typeof diff === 'number' && diff < 0);
+        return `<tr>
+          <td><span class="swatch" style="background:${b.color};margin-right:8px"></span><code>${b.label}</code></td>
+          <td class="tr-num" style="color:var(--muted)">${b.before === null ? '—' : b.before.toLocaleString()}</td>
+          <td class="tr-num" style="font-weight:700">${b.after.toLocaleString()} <span style="color:var(--muted);font-weight:400">(${((b.after / 6208) * 100).toFixed(1)}%)</span></td>
+          <td class="tr-num" style="color:${good ? 'var(--success)' : 'var(--muted)'};font-weight:${good ? '700' : '400'}">${diffStr}</td>
+          <td class="tr-num" style="color:var(--muted)">${b.k2}</td>
+          <td style="color:var(--muted)">${b.note}</td>
+        </tr>`;
+      }).join('');
+    }
+
+    function renderFullHistogram() {
+      const bins = [
+        { lbl: '<5ms', r3: 353, k2: 0 }, { lbl: '5-10', r3: 2186, k2: 1 }, { lbl: '10-20', r3: 2914, k2: 4 },
+        { lbl: '20-50', r3: 731, k2: 20 }, { lbl: '50-100', r3: 24, k2: 0 }, { lbl: '100-500', r3: 0, k2: 406 },
+        { lbl: '0.5-1s', r3: 0, k2: 3442 }, { lbl: '1-2s', r3: 0, k2: 1829 }, { lbl: '2s+', r3: 0, k2: 506 }
+      ];
+      const W = 540, H = 260, padL = 46, padR = 14, padT = 22, padB = 34;
+      const plotW = W - padL - padR, plotH = H - padT - padB, maxY = 3600, colW = plotW / bins.length;
+      let svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;min-width:440px;height:auto;display:block">`;
+      [0, 900, 1800, 2700, 3600].forEach(v => {
+        const y = padT + plotH - (v / maxY) * plotH;
+        svg += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--card-border)" stroke-dasharray="${v ? '3,3' : ''}"/>`;
+        svg += `<text x="${padL - 6}" y="${y + 4}" text-anchor="end" fill="var(--muted)" font-size="12">${v ? (v / 1000).toFixed(1) + 'k' : '0'}</text>`;
+      });
+      const splitX = padL + 5 * colW;
+      svg += `<line x1="${splitX}" y1="${padT}" x2="${splitX}" y2="${padT + plotH}" stroke="var(--warning)" stroke-dasharray="4,3" stroke-width="1.5"/>`;
+      svg += `<text x="${splitX - 6}" y="${padT + 10}" text-anchor="end" fill="var(--chart-1)" font-size="12" font-weight="700">100% rustk3</text>`;
+      svg += `<text x="${splitX + 6}" y="${padT + 10}" text-anchor="start" fill="var(--chart-2)" font-size="12" font-weight="700">99.6% kotlinc</text>`;
+      bins.forEach((b, i) => {
+        const cx = padL + i * colW + colW / 2, bw = Math.min(28, colW * 0.56);
+        if (b.r3 > 0) {
+          const h = Math.max(3, (b.r3 / maxY) * plotH);
+          const tip = `<strong>${b.lbl}</strong><br>rustk3 Fixed: <strong>${b.r3.toLocaleString()}</strong> tests (${((b.r3 / 6208) * 100).toFixed(1)}%)`;
+          svg += `<rect class="bar-hover" style="cursor:pointer" x="${cx - bw / 2}" y="${padT + plotH - h}" width="${bw}" height="${h}" rx="3" fill="var(--chart-1)" data-tip="${tip.replace(/"/g, '&quot;')}"/>`;
+        }
+        if (b.k2 > 0) {
+          const h = Math.max(3, (b.k2 / maxY) * plotH);
+          const tip = `<strong>${b.lbl}</strong><br>kotlinc 2.5.0: <strong>${b.k2.toLocaleString()}</strong> tests (${((b.k2 / 6208) * 100).toFixed(1)}%)`;
+          svg += `<rect class="bar-hover" style="cursor:pointer" x="${cx - bw / 2}" y="${padT + plotH - h}" width="${bw}" height="${h}" rx="3" fill="var(--chart-2)" data-tip="${tip.replace(/"/g, '&quot;')}"/>`;
+        }
+        svg += `<text x="${cx}" y="${H - 10}" text-anchor="middle" fill="var(--muted)" font-size="12">${b.lbl}</text>`;
+      });
+      svg += `</svg>`;
+      const el = document.getElementById('chart-hist-full');
+      el.innerHTML = svg;
+      attachTips(el);
+    }
+
+    function renderPercentiles(scale) {
+      const pts = [
+        { p: 'p5', r3: 4.81, k2: 465.51 }, { p: 'p10', r3: 5.84, k2: 532.84 },
+        { p: 'p25', r3: 7.95, k2: 654.87 }, { p: 'p50', r3: 11.28, k2: 849.51 },
+        { p: 'p75', r3: 15.76, k2: 1281.70 }, { p: 'p90', r3: 21.11, k2: 1862.94 },
+        { p: 'p95', r3: 25.46, k2: 2387.54 }, { p: 'p99', r3: 37.25, k2: 4387.06 }
+      ];
+      const W = 540, H = 260, padL = 54, padR = 20, padT = 18, padB = 34;
+      const plotW = W - padL - padR, plotH = H - padT - padB;
+      const yFn = v => scale === 'log'
+        ? padT + plotH - ((Math.log10(Math.max(1, v))) / Math.log10(10000)) * plotH
+        : padT + plotH - (v / 4500) * plotH;
+      const ticks = scale === 'log' ? [1, 10, 100, 1000, 10000] : [0, 1000, 2000, 3000, 4500];
+      let svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;min-width:420px;height:auto;display:block">`;
+      ticks.forEach(t => {
+        const y = yFn(t);
+        svg += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--card-border)" stroke-dasharray="${t ? '3,3' : ''}"/>`;
+        svg += `<text x="${padL - 6}" y="${y + 4}" text-anchor="end" fill="var(--muted)" font-size="12">${t >= 1000 ? (t / 1000) + 's' : t + 'ms'}</text>`;
+      });
+      const xAt = i => padL + (i / (pts.length - 1)) * plotW;
+      svg += `<path d="${pts.map((d, i) => `${i ? 'L' : 'M'} ${xAt(i)} ${yFn(d.k2)}`).join(' ')}" fill="none" stroke="var(--chart-2)" stroke-width="2.5"/>`;
+      svg += `<path d="${pts.map((d, i) => `${i ? 'L' : 'M'} ${xAt(i)} ${yFn(d.r3)}`).join(' ')}" fill="none" stroke="var(--chart-1)" stroke-width="2.5"/>`;
+      pts.forEach((d, i) => {
+        const x = xAt(i);
+        svg += `<text x="${x}" y="${H - 10}" text-anchor="middle" fill="var(--muted)" font-size="12">${d.p}</text>`;
+        const tipK = `<strong>${d.p} &mdash; kotlinc 2.5.0</strong><br>${d.k2.toLocaleString()} ms (${(d.k2 / d.r3).toFixed(1)}&times; slower)`;
+        const tipR = `<strong>${d.p} &mdash; rustk3 Fixed</strong><br>${d.r3.toLocaleString()} ms (${(d.k2 / d.r3).toFixed(1)}&times; faster)`;
+        svg += `<circle class="bar-hover" style="cursor:pointer" cx="${x}" cy="${yFn(d.k2)}" r="5" fill="var(--chart-2)" data-tip="${tipK.replace(/"/g, '&quot;')}"/>`;
+        svg += `<circle class="bar-hover" style="cursor:pointer" cx="${x}" cy="${yFn(d.r3)}" r="5" fill="var(--chart-1)" data-tip="${tipR.replace(/"/g, '&quot;')}"/>`;
+      });
+      svg += `</svg>`;
+      const el = document.getElementById('chart-percentiles');
+      el.innerHTML = svg;
+      attachTips(el);
+    }
+
+    let catFilter = 'top25';
+    function renderCategories() {
+      const q = document.getElementById('cat-search').value.trim().toLowerCase();
+      const sortBy = document.getElementById('cat-sort').value;
+      let list = ALL_CATS.map(([name, total, r3, k2, parsed]) => ({
+        name, total, r3, k2, parsed, r3pct: (r3 / total) * 100, k2pct: (k2 / total) * 100, gap: k2 - r3
+      }));
+      if (q) list = list.filter(c => c.name.toLowerCase().includes(q));
+      else if (catFilter === 'high') list = list.filter(c => c.r3pct >= 50);
+      else if (catFilter === 'gaps') list = list.filter(c => c.r3pct < 25 && c.total >= 5);
+      else if (catFilter === 'perfect') list = list.filter(c => c.r3 === c.total);
+      if (sortBy === 'total') list.sort((a, b) => b.total - a.total || b.r3 - a.r3);
+      else if (sortBy === 'r3') list.sort((a, b) => b.r3 - a.r3 || b.total - a.total);
+      else if (sortBy === 'pct') list.sort((a, b) => b.r3pct - a.r3pct || b.total - a.total);
+      else if (sortBy === 'gap') list.sort((a, b) => b.gap - a.gap);
+      else list.sort((a, b) => a.name.localeCompare(b.name));
+      if (!q && catFilter === 'top25') list = list.slice(0, 25);
+      document.getElementById('cat-count-badge').textContent = `Showing ${list.length} of 153 categories`;
+      const wrap = document.getElementById('cat-list');
+      if (!list.length) { wrap.innerHTML = `<div style="padding:28px;text-align:center;color:var(--muted)">No matching categories.</div>`; return; }
+      wrap.innerHTML = list.map(c => {
+        const tip = `<strong>${c.name}</strong> (${c.total} tests)<br>rustk3 Fixed: <strong>${c.r3}/${c.total} (${c.r3pct.toFixed(1)}%)</strong><br>kotlinc 2.5.0: <strong>${c.k2}/${c.total} (${c.k2pct.toFixed(1)}%)</strong><br>Parsed: ${c.parsed}/${c.total}`;
+        return `<div class="cat-row bar-hover" data-tip="${tip.replace(/"/g, '&quot;')}">
+          <div style="display:flex;justify-content:space-between;gap:6px;min-width:0"><span class="cat-name">${c.name}</span><span style="color:var(--muted)">(${c.total})</span></div>
+          <div class="cat-bar-track">
+            <div class="cat-bar-fill" style="width:${c.k2pct.toFixed(2)}%;background:var(--chart-2);opacity:0.35"></div>
+            <div class="cat-bar-fill" style="width:${c.r3pct.toFixed(2)}%;background:var(--chart-1)"></div>
+          </div>
+          <div class="cat-nums">
+            <span style="font-weight:700">${c.r3}/${c.total} <span style="color:var(--chart-1)">(${c.r3pct.toFixed(0)}%)</span></span>
+            <span style="color:var(--muted)">k2: ${c.k2pct.toFixed(0)}%</span>
+          </div>
+        </div>`;
+      }).join('');
+      attachTips(wrap);
+    }
+
+    function renderRepoCharts() {
+      const W = 540, H = 260, padL = 148, padR = 64, padT = 10, padB = 26;
+      const plotW = W - padL - padR, plotH = H - padT - padB, rowH = plotH / EXAMPLES.length, maxS = 2500;
+      let svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;min-width:420px;height:auto;display:block">`;
+      [0, 500, 1000, 1500, 2000, 2500].forEach(v => {
+        const x = padL + (v / maxS) * plotW;
+        svg += `<line x1="${x}" y1="${padT}" x2="${x}" y2="${padT + plotH}" stroke="var(--card-border)" stroke-dasharray="${v ? '3,3' : ''}"/>`;
+        svg += `<text x="${x}" y="${H - 6}" text-anchor="middle" fill="var(--muted)" font-size="12">${v}x</text>`;
+      });
+      EXAMPLES.forEach((e, i) => {
+        const y = padT + i * rowH + 6, bh = Math.max(14, rowH - 12), w = (e.speedup / maxS) * plotW;
+        const tip = `<strong>${e.name}</strong><br>rustk3 --fast: <strong>${e.r3ms} ms</strong> (${e.r3kb} KB)<br>kotlinc 2.5.0: <strong>${e.k2ms.toLocaleString()} ms</strong> (${e.k2kb.toLocaleString()} KB)<br>Speedup: <strong>${e.speedup.toLocaleString()}&times;</strong>`;
+        svg += `<text x="${padL - 8}" y="${y + bh / 2 + 4}" text-anchor="end" fill="var(--fg)" font-size="12" font-family="monospace">${e.name}</text>`;
+        svg += `<rect class="bar-hover" style="cursor:pointer" x="${padL}" y="${y}" width="${w}" height="${bh}" rx="3" fill="var(--chart-1)" data-tip="${tip.replace(/"/g, '&quot;')}"/>`;
+        svg += `<text x="${padL + w + 5}" y="${y + bh / 2 + 4}" fill="var(--success)" font-size="12" font-weight="700">${e.speedup.toFixed(0)}x</text>`;
+      });
+      svg += `</svg>`;
+      const exEl = document.getElementById('chart-examples'); exEl.innerHTML = svg; attachTips(exEl);
+
+      const cw = 540, ch = 260, cpl = 72, cpr = 52, cpt = 10, cpb = 26;
+      const cpw = cw - cpl - cpr, cph = ch - cpt - cpb, crh = cph / COMPUTE.length, maxMs = 620;
+      let csvg = `<svg viewBox="0 0 ${cw} ${ch}" style="width:100%;min-width:400px;height:auto;display:block">`;
+      [0, 150, 300, 450, 600].forEach(v => {
+        const x = cpl + (v / maxMs) * cpw;
+        csvg += `<line x1="${x}" y1="${cpt}" x2="${x}" y2="${cpt + cph}" stroke="var(--card-border)" stroke-dasharray="${v ? '3,3' : ''}"/>`;
+        csvg += `<text x="${x}" y="${ch - 6}" text-anchor="middle" fill="var(--muted)" font-size="12">${v}ms</text>`;
+      });
+      COMPUTE.forEach((c, i) => {
+        const y0 = cpt + i * crh + 5, wr = Math.max(4, (c.r3 / maxMs) * cpw), wk = Math.max(4, (c.k2 / maxMs) * cpw);
+        const tip = `<strong>${c.name}</strong><br>rustk3 --fast: <strong>${c.r3} ms</strong><br>kotlinc 2.5.0: <strong>${c.k2} ms</strong><br>Checksum: <code>${c.cs}</code>`;
+        csvg += `<text x="${cpl - 8}" y="${y0 + 18}" text-anchor="end" fill="var(--fg)" font-size="12" font-weight="${c.name === 'Total' ? '700' : '500'}">${c.name}</text>`;
+        csvg += `<rect class="bar-hover" style="cursor:pointer" x="${cpl}" y="${y0 + 2}" width="${wr}" height="11" rx="2.5" fill="var(--chart-1)" data-tip="${tip.replace(/"/g, '&quot;')}"/>`;
+        csvg += `<rect class="bar-hover" style="cursor:pointer" x="${cpl}" y="${y0 + 15}" width="${wk}" height="11" rx="2.5" fill="var(--chart-2)" data-tip="${tip.replace(/"/g, '&quot;')}"/>`;
+        csvg += `<text x="${cpl + Math.max(wr, wk) + 5}" y="${y0 + 17}" fill="var(--muted)" font-size="12">${c.r3}ms</text>`;
+      });
+      csvg += `</svg>`;
+      const compEl = document.getElementById('chart-compute'); compEl.innerHTML = csvg; attachTips(compEl);
+
+      document.getElementById('repo-table-body').innerHTML = EXAMPLES.map(e => `
+        <tr>
+          <td><code>${e.name}</code></td>
+          <td class="tr-num" style="color:var(--muted)">${e.k2ms.toLocaleString()} ms</td>
+          <td class="tr-num" style="font-weight:700;color:var(--chart-1)">${e.r3ms.toFixed(2)} ms</td>
+          <td class="tr-num" style="font-weight:700;color:var(--success)">${e.speedup.toLocaleString()}&times;</td>
+          <td class="tr-num" style="color:var(--muted)">${e.r3kb} KB <span style="opacity:0.65">vs ${(e.k2kb / 1024).toFixed(1)} MB</span></td>
+          <td class="tr-num" style="font-weight:700;color:var(--success)">EXACT</td>
+        </tr>
+      `).join('');
+    }
+
+    const navTabs = Array.from(document.querySelectorAll('.nav-tab'));
+    const sections = {
+      overview: document.getElementById('tab-overview'),
+      failures: document.getElementById('tab-failures'),
+      latency: document.getElementById('tab-latency'),
+      categories: document.getElementById('tab-categories'),
+      repo: document.getElementById('tab-repo')
+    };
+    navTabs.forEach(btn => btn.addEventListener('click', () => {
+      const key = btn.dataset.tab;
+      navTabs.forEach(b => b.setAttribute('aria-selected', String(b === btn)));
+      Object.entries(sections).forEach(([k, sec]) => sec.classList.toggle('hidden', k !== key));
+    }));
+    document.querySelectorAll('[data-funnel]').forEach(btn => btn.addEventListener('click', () => {
+      document.querySelectorAll('[data-funnel]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      renderFunnel(btn.dataset.funnel);
+    }));
+    document.querySelectorAll('[data-failscope]').forEach(btn => btn.addEventListener('click', () => {
+      document.querySelectorAll('[data-failscope]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      renderDonut(btn.dataset.failscope);
+    }));
+    document.querySelectorAll('[data-scale]').forEach(btn => btn.addEventListener('click', () => {
+      document.querySelectorAll('[data-scale]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      renderPercentiles(btn.dataset.scale);
+    }));
+    document.querySelectorAll('[data-catfilter]').forEach(btn => btn.addEventListener('click', () => {
+      catFilter = btn.dataset.catfilter;
+      document.querySelectorAll('[data-catfilter]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      renderCategories();
+    }));
+    document.getElementById('cat-search').addEventListener('input', renderCategories);
+    document.getElementById('cat-sort').addEventListener('change', renderCategories);
+
+    attachTips(document);
+    renderOverviewBars();
+    renderFunnel('all');
+    renderDonut('all');
+    renderFailureDelta();
+    renderFailureTable();
+    renderFullHistogram();
+    renderPercentiles('log');
+    renderCategories();
+    renderRepoCharts();
+  </script>
+</body>
+</html>

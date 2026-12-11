@@ -1,3 +1,7 @@
+# Rust build artifacts
+target/
+rustk3/target/
+
 # Zig build artifacts
 zig-cache/
 .zig-cache/
@@ -20,9 +24,10 @@ replay_pid*
 *.swp
 *.swo
 
-# Kotlin Gradle / Build caches
+# Kotlin Gradle / Build caches & official Kotlin clone
 .kotlin/
 .gradle/
 build/
 dist/
 prompt.md
+kotlin/

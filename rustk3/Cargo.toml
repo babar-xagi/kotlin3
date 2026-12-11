@@ -1,0 +1,21 @@
+[workspace]
+members = [
+    "crates/k3_syntax",
+    "crates/k3_fir",
+    "crates/k3_ir",
+    "crates/k3_jvm",
+    "crates/k3_pkg",
+    "crates/k3_cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.9.0"
+edition = "2024"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

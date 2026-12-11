@@ -4,6 +4,26 @@ All notable changes to **Kotlin3 (`k3`)** are documented here.
 
 ---
 
+## 🚀 [0.9.0] — `rustk3` Official Kotlin 2.5 Compiler Overhaul & Visual Benchmark Suite
+
+### 🔥 Major Compiler Upgrades (`rustk3/`)
+- **5.24× Jump on Official `JetBrains/kotlin` `codegen/box/` Suite (6,208 Eligible Single-File JVM Tests)**:
+  - Strict `--fast` mode (zero `kotlinc` fallback, OpenJDK 27 `-Xverify:all`): **`483 → 2,532 / 6,208` (`7.78% → 40.79%`)** passing natively.
+  - Pure-core Kotlin subset: **`195 → 1,297 / 2,621` (`7.44% → 49.48%`, `6.65×` gain)**; **138 / 153** official feature categories now pass (`+48` categories).
+  - Lex & Parse rate surged **`47.42% → 98.26%`** (`6,100 / 6,208`), official `psi/` valid syntax surged **`43.70% → 86.96%`** (`400 / 460`).
+  - **100% elimination of compiler crashes (`build_fail`: `5 → 0`)** and **80.4% reduction in JVM `VerifyError`s (`1,344 → 263`)**.
+- **Lexer, Parser & Precedence Fixes (`k3_syntax`)**: Fixed official Kotlin operator precedence (`infix_bp`), fixed postfix `++`/`--` ASI newline handling, added full Kotlin 2.5 grammar (annotations, `enum`, `companion`, `init`, secondary constructors, custom `get()`/`set()`, `by`, `::` callable/constructor refs, `fun interface`, `context(...)`, labeled loops, multi-dollar `$$"..."`, `""""` raw strings, Unicode identifiers).
+- **JVM Bytecode Engine (`k3_jvm`)**: Added `CodeBuilder` terminator/branch-target tracking, local-aware `MethodGen::guess_expr_type`, full inheritance/`super(...)`, transitive interface defaults, synthetic JVM bridge methods, SAM `fun interface` lambda conversion & `this` capture, `K3IntRange` (`..`/`..<`/`until`/`downTo`/`step`/`reversed`), all 9 primitive arrays, safe reference arithmetic/operators, non-null casts, and compile-time `trimIndent()`/`trimMargin()`.
+- **Note**: `zigk3/` was kept untouched in this release per project roadmap focus on `rustk3`.
+
+### 📊 Reports & Benchmarks Added
+- [`summary_official.md`](summary_official.md): Complete architectural breakdown of the official `JetBrains/kotlin` monorepo.
+- [`summary.md`](summary.md): Baseline official compiler test results for `zigk3` and `rustk3`.
+- [`fix_summary.md`](fix_summary.md): Complete before-vs-after & head-to-head report comparing fixed `rustk3` against official `kotlinc 2.5.0` (`5,674 / 6,208`, `849.51 ms` warm median vs `rustk3`'s **`11.28 ms`** cold median — **`75×` faster** than warm `kotlinc`, **`~2,000×` faster** on cold CLI examples).
+- [`benchmark_report.html`](benchmark_report.html): Self-contained interactive offline HTML/CSS/SVG visual benchmark dashboard (5 tabs, dark/light theme toggle, latency histograms & percentiles, failure anatomy, and all 153 official categories).
+
+---
+
 ## ⚡ [0.8.0] — Pure Zig (`0.17.1`) + Kotlin Zero-Dependency Release
 
 ### 🏗️ Architecture & Language Consolidation

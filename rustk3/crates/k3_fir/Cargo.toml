@@ -1,0 +1,7 @@
+[package]
+name = "k3_fir"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+k3_syntax = { path = "../k3_syntax" }
