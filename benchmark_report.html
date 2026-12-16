@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Kotlin3 (rustk3) vs Official kotlinc 2.5.0 — Visual Benchmark Report</title>
+  <title>Rust K3 Benchmark Verification · December 2026</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -373,17 +373,362 @@
       max-width: 290px;
       transition: opacity 100ms ease;
     }
+
+    .verification-table tbody th { text-align: left; font-weight: 600; }
+    .verification-table td, .verification-table th { font-variant-numeric: tabular-nums; }
+    .verification-table td { white-space: nowrap; }
+    .archive summary, .container details summary { cursor: pointer; color: var(--fg); font-weight: 650; }
+    .archive[open] > summary { margin-bottom: 12px; }
+    .container a { color: var(--chart-1); }
+    .container pre { margin-bottom: 0; }
   </style>
 </head>
 <body>
   <div class="container">
+
+    <header class="card" id="current-verification">
+      <div class="header-top">
+        <div>
+          <h1>Rust K3 benchmark verification</h1>
+          <p class="muted">13 December 2026 · Rust K3 0.9.0 · JetBrains Kotlin/JVM 2.5.0 comparison</p>
+          <p><a href="#verification-method">Run details</a> · <a href="#historical-report">Historical report</a></p>
+        </div>
+        <button id="theme-toggle" class="theme-btn" type="button">Light Mode</button>
+      </div>
+      <div class="kpi-grid">
+        <div class="subcard"><div class="kpi-label">JVM fixtures passed</div><div class="kpi-val">4,906 <span>/ 11,174</span></div><div class="kpi-sub">43.9% of selected files</div></div>
+        <div class="subcard"><div class="kpi-label">Failed fixtures</div><div class="kpi-val">5,895</div><div class="kpi-sub">0 separately classified as unsupported</div></div>
+        <div class="subcard"><div class="kpi-label">Skipped fixtures</div><div class="kpi-val">373</div><div class="kpi-sub">Upstream directives or no runnable box()</div></div>
+        <div class="subcard"><div class="kpi-label">Rust workspace tests</div><div class="kpi-val">31</div><div class="kpi-sub">All passed</div></div>
+        <div class="subcard"><div class="kpi-label">Cold compile speedup</div><div class="kpi-val">3,036–4,431×</div><div class="kpi-sub">7 workloads with matching output</div></div>
+        <div class="subcard"><div class="kpi-label">Warm compile speedup</div><div class="kpi-val">109–376×</div><div class="kpi-sub">Same matched workload sample</div></div>
+      </div>
+    </header>
+    <section class="card stack" aria-labelledby="jvm-verification-heading">
+      <h2 id="jvm-verification-heading">Official JVM codegen fixtures</h2>
+      <p class="muted">The Rust K3 harness selected every <code>.kt</code> file in upstream <code>box</code> and <code>boxJvm</code>. A pass means the native JAR passed JVM verification and <code>box()</code> returned its expected value. This is a fixture-file sweep. The JetBrains Gradle suite generates its own test instances and uses a different denominator.</p>
+      <div class="scroll-x"><table class="verification-table" aria-label="Native Rust fixture results by upstream suite">
+            <thead>
+              <tr><th scope="col">Suite</th><th scope="col">Passed</th><th scope="col">Failed</th><th scope="col">Unsupported</th><th scope="col">Skipped</th><th scope="col">Selected</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row"><code>box</code></th><td>4,029</td><td>3,505</td><td>0</td><td>335</td><td>7,869</td></tr>
+              <tr><th scope="row"><code>boxJvm</code></th><td>877</td><td>2,390</td><td>0</td><td>38</td><td>3,305</td></tr>
+              <tr><th scope="row">Total</th><td>4,906</td><td>5,895</td><td>0</td><td>373</td><td>11,174</td></tr>
+            </tbody>
+          </table></div>
+      <div class="scroll-x"><table class="verification-table" aria-label="Native Rust failures by outcome">
+            <thead>
+              <tr><th scope="col">Failure outcome</th><th scope="col">Count</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">Compile failure</th><td>405</td></tr>
+              <tr><th scope="row">JVM verification or execution failure</th><td>4,059</td></tr>
+              <tr><th scope="row">JVM timeout</th><td>15</td></tr>
+              <tr><th scope="row">Wrong <code>box()</code> result</th><td>1,416</td></tr>
+            </tbody>
+          </table></div>
+      <p class="muted">Skip reasons: target excludes JVM (239); upstream ignores JVM (105); upstream excludes the JVM backend (28); upstream disables execution (1).</p>
+      <details>
+        <summary>Fixture results by feature folder</summary>
+        <div class="scroll-x"><table class="verification-table" aria-label="Native Rust fixture results by feature folder">
+            <thead>
+              <tr><th scope="col">Folder</th><th scope="col">Passed</th><th scope="col">Failed</th><th scope="col">Unsupported</th><th scope="col">Skipped</th><th scope="col">Selected</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row"><code>inlineClasses</code></th><td>576</td><td>510</td><td>0</td><td>4</td><td>1,090</td></tr>
+              <tr><th scope="row"><code>ranges</code></th><td>721</td><td>136</td><td>0</td><td>3</td><td>860</td></tr>
+              <tr><th scope="row"><code>reflection</code></th><td>87</td><td>706</td><td>0</td><td>19</td><td>812</td></tr>
+              <tr><th scope="row"><code>coroutines</code></th><td>221</td><td>424</td><td>0</td><td>5</td><td>650</td></tr>
+              <tr><th scope="row"><code>callableReference</code></th><td>109</td><td>279</td><td>0</td><td>2</td><td>390</td></tr>
+              <tr><th scope="row"><code>multiplatform</code></th><td>164</td><td>106</td><td>0</td><td>12</td><td>282</td></tr>
+              <tr><th scope="row"><code>inference</code></th><td>186</td><td>60</td><td>0</td><td>19</td><td>265</td></tr>
+              <tr><th scope="row"><code>controlStructures</code></th><td>124</td><td>108</td><td>0</td><td>0</td><td>232</td></tr>
+              <tr><th scope="row"><code>invokedynamic</code></th><td>69</td><td>149</td><td>0</td><td>0</td><td>218</td></tr>
+              <tr><th scope="row"><code>delegatedProperty</code></th><td>18</td><td>155</td><td>0</td><td>1</td><td>174</td></tr>
+              <tr><th scope="row"><code>inline</code></th><td>107</td><td>41</td><td>0</td><td>22</td><td>170</td></tr>
+              <tr><th scope="row"><code>properties</code></th><td>79</td><td>74</td><td>0</td><td>16</td><td>169</td></tr>
+              <tr><th scope="row"><code>jvm8</code></th><td>42</td><td>121</td><td>0</td><td>0</td><td>163</td></tr>
+              <tr><th scope="row"><code>annotations</code></th><td>36</td><td>121</td><td>0</td><td>2</td><td>159</td></tr>
+              <tr><th scope="row"><code>compileKotlinAgainstKotlin</code></th><td>58</td><td>96</td><td>0</td><td>4</td><td>158</td></tr>
+              <tr><th scope="row"><code>bridges</code></th><td>84</td><td>67</td><td>0</td><td>2</td><td>153</td></tr>
+              <tr><th scope="row"><code>sam</code></th><td>34</td><td>100</td><td>0</td><td>0</td><td>134</td></tr>
+              <tr><th scope="row"><code>javaInterop</code></th><td>59</td><td>70</td><td>0</td><td>3</td><td>132</td></tr>
+              <tr><th scope="row"><code>classes</code></th><td>68</td><td>62</td><td>0</td><td>0</td><td>130</td></tr>
+              <tr><th scope="row"><code>enum</code></th><td>37</td><td>91</td><td>0</td><td>1</td><td>129</td></tr>
+              <tr><th scope="row"><code>objects</code></th><td>41</td><td>82</td><td>0</td><td>2</td><td>125</td></tr>
+              <tr><th scope="row"><code>functions</code></th><td>52</td><td>69</td><td>0</td><td>0</td><td>121</td></tr>
+              <tr><th scope="row"><code>contextParameters</code></th><td>23</td><td>94</td><td>0</td><td>2</td><td>119</td></tr>
+              <tr><th scope="row"><code>when</code></th><td>90</td><td>25</td><td>0</td><td>3</td><td>118</td></tr>
+              <tr><th scope="row"><code>closures</code></th><td>37</td><td>77</td><td>0</td><td>1</td><td>115</td></tr>
+              <tr><th scope="row"><code>regressions</code></th><td>69</td><td>43</td><td>0</td><td>1</td><td>113</td></tr>
+              <tr><th scope="row"><code>primitiveTypes</code></th><td>92</td><td>19</td><td>0</td><td>1</td><td>112</td></tr>
+              <tr><th scope="row"><code>fir</code></th><td>58</td><td>50</td><td>0</td><td>0</td><td>108</td></tr>
+              <tr><th scope="row"><code>casts</code></th><td>47</td><td>50</td><td>0</td><td>9</td><td>106</td></tr>
+              <tr><th scope="row"><code>defaultArguments</code></th><td>43</td><td>61</td><td>0</td><td>1</td><td>105</td></tr>
+              <tr><th scope="row"><code>arrays</code></th><td>39</td><td>65</td><td>0</td><td>0</td><td>104</td></tr>
+              <tr><th scope="row"><code>evaluate</code></th><td>42</td><td>36</td><td>0</td><td>10</td><td>88</td></tr>
+              <tr><th scope="row"><code>companionBlocksAndExtensions</code></th><td>5</td><td>81</td><td>0</td><td>0</td><td>86</td></tr>
+              <tr><th scope="row"><code>reified</code></th><td>17</td><td>60</td><td>0</td><td>4</td><td>81</td></tr>
+              <tr><th scope="row"><code>versionOverloads</code></th><td>24</td><td>46</td><td>0</td><td>0</td><td>70</td></tr>
+              <tr><th scope="row"><code>multiDecl</code></th><td>8</td><td>61</td><td>0</td><td>0</td><td>69</td></tr>
+              <tr><th scope="row"><code>extensionFunctions</code></th><td>8</td><td>58</td><td>0</td><td>0</td><td>66</td></tr>
+              <tr><th scope="row"><code>syntheticAccessors</code></th><td>32</td><td>30</td><td>0</td><td>2</td><td>64</td></tr>
+              <tr><th scope="row"><code>diagnostics</code></th><td>41</td><td>20</td><td>0</td><td>0</td><td>61</td></tr>
+              <tr><th scope="row"><code>innerNested</code></th><td>26</td><td>35</td><td>0</td><td>0</td><td>61</td></tr>
+              <tr><th scope="row"><code>dataClasses</code></th><td>48</td><td>12</td><td>0</td><td>0</td><td>60</td></tr>
+              <tr><th scope="row"><code>delegation</code></th><td>8</td><td>50</td><td>0</td><td>2</td><td>60</td></tr>
+              <tr><th scope="row"><code>unsignedTypes</code></th><td>29</td><td>31</td><td>0</td><td>0</td><td>60</td></tr>
+              <tr><th scope="row"><code>wasm-new-exception-handling</code></th><td>0</td><td>0</td><td>0</td><td>57</td><td>57</td></tr>
+              <tr><th scope="row"><code>wasm-old-exception-handling</code></th><td>0</td><td>0</td><td>0</td><td>57</td><td>57</td></tr>
+              <tr><th scope="row"><code>builtinStubMethods</code></th><td>12</td><td>44</td><td>0</td><td>0</td><td>56</td></tr>
+              <tr><th scope="row"><code>funInterface</code></th><td>21</td><td>33</td><td>0</td><td>0</td><td>54</td></tr>
+              <tr><th scope="row"><code>inlineEvaluationOrder</code></th><td>41</td><td>11</td><td>0</td><td>1</td><td>53</td></tr>
+              <tr><th scope="row"><code>ir</code></th><td>21</td><td>23</td><td>0</td><td>7</td><td>51</td></tr>
+              <tr><th scope="row"><code>collections</code></th><td>11</td><td>36</td><td>0</td><td>3</td><td>50</td></tr>
+              <tr><th scope="row"><code>ieee754</code></th><td>26</td><td>22</td><td>0</td><td>0</td><td>48</td></tr>
+              <tr><th scope="row"><code>smartCasts</code></th><td>24</td><td>22</td><td>0</td><td>2</td><td>48</td></tr>
+              <tr><th scope="row"><code>boxingOptimization</code></th><td>34</td><td>12</td><td>0</td><td>0</td><td>46</td></tr>
+              <tr><th scope="row"><code>strings</code></th><td>24</td><td>19</td><td>0</td><td>0</td><td>43</td></tr>
+              <tr><th scope="row"><code>jvmStatic</code></th><td>18</td><td>24</td><td>0</td><td>0</td><td>42</td></tr>
+              <tr><th scope="row"><code>localClasses</code></th><td>14</td><td>28</td><td>0</td><td>0</td><td>42</td></tr>
+              <tr><th scope="row"><code>super</code></th><td>12</td><td>29</td><td>0</td><td>1</td><td>42</td></tr>
+              <tr><th scope="row"><code>basics</code></th><td>26</td><td>15</td><td>0</td><td>0</td><td>41</td></tr>
+              <tr><th scope="row"><code>fullValueClasses</code></th><td>19</td><td>20</td><td>0</td><td>2</td><td>41</td></tr>
+              <tr><th scope="row"><code>traits</code></th><td>19</td><td>22</td><td>0</td><td>0</td><td>41</td></tr>
+              <tr><th scope="row"><code>typealias</code></th><td>23</td><td>15</td><td>0</td><td>0</td><td>38</td></tr>
+              <tr><th scope="row"><code>function</code></th><td>25</td><td>12</td><td>0</td><td>0</td><td>37</td></tr>
+              <tr><th scope="row"><code>operatorConventions</code></th><td>12</td><td>25</td><td>0</td><td>0</td><td>37</td></tr>
+              <tr><th scope="row"><code>fakeOverride</code></th><td>25</td><td>9</td><td>0</td><td>0</td><td>34</td></tr>
+              <tr><th scope="row"><code>secondaryConstructors</code></th><td>8</td><td>26</td><td>0</td><td>0</td><td>34</td></tr>
+              <tr><th scope="row"><code>specialBuiltins</code></th><td>5</td><td>29</td><td>0</td><td>0</td><td>34</td></tr>
+              <tr><th scope="row"><code>extensionProperties</code></th><td>10</td><td>23</td><td>0</td><td>0</td><td>33</td></tr>
+              <tr><th scope="row"><code>typeErasure</code></th><td>10</td><td>23</td><td>0</td><td>0</td><td>33</td></tr>
+              <tr><th scope="row"><code>javaVisibility</code></th><td>21</td><td>11</td><td>0</td><td>0</td><td>32</td></tr>
+              <tr><th scope="row"><code>jvmField</code></th><td>18</td><td>14</td><td>0</td><td>0</td><td>32</td></tr>
+              <tr><th scope="row"><code>platformTypes</code></th><td>23</td><td>9</td><td>0</td><td>0</td><td>32</td></tr>
+              <tr><th scope="row"><code>binaryOp</code></th><td>12</td><td>14</td><td>0</td><td>4</td><td>30</td></tr>
+              <tr><th scope="row"><code>assert</code></th><td>2</td><td>22</td><td>0</td><td>5</td><td>29</td></tr>
+              <tr><th scope="row"><code>intrinsics</code></th><td>8</td><td>21</td><td>0</td><td>0</td><td>29</td></tr>
+              <tr><th scope="row"><code>topLevelInitializtion</code></th><td>10</td><td>16</td><td>0</td><td>3</td><td>29</td></tr>
+              <tr><th scope="row"><code>enclosing</code></th><td>1</td><td>27</td><td>0</td><td>0</td><td>28</td></tr>
+              <tr><th scope="row"><code>try</code></th><td>23</td><td>5</td><td>0</td><td>0</td><td>28</td></tr>
+              <tr><th scope="row"><code>vararg</code></th><td>8</td><td>20</td><td>0</td><td>0</td><td>28</td></tr>
+              <tr><th scope="row"><code>increment</code></th><td>6</td><td>21</td><td>0</td><td>0</td><td>27</td></tr>
+              <tr><th scope="row"><code>initializers</code></th><td>18</td><td>8</td><td>0</td><td>0</td><td>26</td></tr>
+              <tr><th scope="row"><code>multifileClasses</code></th><td>14</td><td>12</td><td>0</td><td>0</td><td>26</td></tr>
+              <tr><th scope="row"><code>safeCall</code></th><td>12</td><td>14</td><td>0</td><td>0</td><td>26</td></tr>
+              <tr><th scope="row"><code>fp</code></th><td>14</td><td>11</td><td>0</td><td>0</td><td>25</td></tr>
+              <tr><th scope="row"><code>contracts</code></th><td>9</td><td>15</td><td>0</td><td>0</td><td>24</td></tr>
+              <tr><th scope="row"><code>finally</code></th><td>13</td><td>11</td><td>0</td><td>0</td><td>24</td></tr>
+              <tr><th scope="row"><code>boxing</code></th><td>17</td><td>4</td><td>0</td><td>2</td><td>23</td></tr>
+              <tr><th scope="row"><code>classDelegation</code></th><td>5</td><td>18</td><td>0</td><td>0</td><td>23</td></tr>
+              <tr><th scope="row"><code>javaFieldAndKotlinProperty</code></th><td>2</td><td>8</td><td>0</td><td>13</td><td>23</td></tr>
+              <tr><th scope="row"><code>suspendConversion</code></th><td>16</td><td>4</td><td>0</td><td>2</td><td>22</td></tr>
+              <tr><th scope="row"><code>jvmName</code></th><td>10</td><td>11</td><td>0</td><td>0</td><td>21</td></tr>
+              <tr><th scope="row"><code>jvmOverloads</code></th><td>2</td><td>19</td><td>0</td><td>0</td><td>21</td></tr>
+              <tr><th scope="row"><code>lambda</code></th><td>17</td><td>4</td><td>0</td><td>0</td><td>21</td></tr>
+              <tr><th scope="row"><code>controlflow</code></th><td>16</td><td>4</td><td>0</td><td>0</td><td>20</td></tr>
+              <tr><th scope="row"><code>wasmStringSwitch</code></th><td>20</td><td>0</td><td>0</td><td>0</td><td>20</td></tr>
+              <tr><th scope="row"><code>javaDirect</code></th><td>10</td><td>9</td><td>0</td><td>0</td><td>19</td></tr>
+              <tr><th scope="row"><code>bce</code></th><td>17</td><td>1</td><td>0</td><td>0</td><td>18</td></tr>
+              <tr><th scope="row"><code>lateinit</code></th><td>4</td><td>14</td><td>0</td><td>0</td><td>18</td></tr>
+              <tr><th scope="row"><code>lazyCodegen</code></th><td>15</td><td>3</td><td>0</td><td>0</td><td>18</td></tr>
+              <tr><th scope="row"><code>strictEquals</code></th><td>8</td><td>10</td><td>0</td><td>0</td><td>18</td></tr>
+              <tr><th scope="row"><code>argumentOrder</code></th><td>10</td><td>6</td><td>0</td><td>1</td><td>17</td></tr>
+              <tr><th scope="row"><code>classLiteral</code></th><td>9</td><td>8</td><td>0</td><td>0</td><td>17</td></tr>
+              <tr><th scope="row"><code>genericJvmSignature</code></th><td>6</td><td>11</td><td>0</td><td>0</td><td>17</td></tr>
+              <tr><th scope="row"><code>inlineSizeReduction</code></th><td>16</td><td>1</td><td>0</td><td>0</td><td>17</td></tr>
+              <tr><th scope="row"><code>jsAstOptimizations</code></th><td>15</td><td>0</td><td>0</td><td>2</td><td>17</td></tr>
+              <tr><th scope="row"><code>package</code></th><td>9</td><td>6</td><td>0</td><td>2</td><td>17</td></tr>
+              <tr><th scope="row"><code>collectionLiterals</code></th><td>0</td><td>16</td><td>0</td><td>0</td><td>16</td></tr>
+              <tr><th scope="row"><code>constructorCall</code></th><td>2</td><td>14</td><td>0</td><td>0</td><td>16</td></tr>
+              <tr><th scope="row"><code>directInvokeOptimization</code></th><td>8</td><td>8</td><td>0</td><td>0</td><td>16</td></tr>
+              <tr><th scope="row"><code>escapeAnalysis</code></th><td>16</td><td>0</td><td>0</td><td>0</td><td>16</td></tr>
+              <tr><th scope="row"><code>statics</code></th><td>6</td><td>10</td><td>0</td><td>0</td><td>16</td></tr>
+              <tr><th scope="row"><code>syntheticExtensions</code></th><td>2</td><td>14</td><td>0</td><td>0</td><td>16</td></tr>
+              <tr><th scope="row"><code>volatile</code></th><td>8</td><td>1</td><td>0</td><td>7</td><td>16</td></tr>
+              <tr><th scope="row"><code>innerClass</code></th><td>1</td><td>14</td><td>0</td><td>0</td><td>15</td></tr>
+              <tr><th scope="row"><code>labels</code></th><td>7</td><td>7</td><td>0</td><td>1</td><td>15</td></tr>
+              <tr><th scope="row"><code>nullCheckOptimization</code></th><td>6</td><td>9</td><td>0</td><td>0</td><td>15</td></tr>
+              <tr><th scope="row"><code>unit</code></th><td>12</td><td>3</td><td>0</td><td>0</td><td>15</td></tr>
+              <tr><th scope="row"><code>companionBlocksAndExtentions</code></th><td>0</td><td>13</td><td>0</td><td>1</td><td>14</td></tr>
+              <tr><th scope="row"><code>constants</code></th><td>7</td><td>6</td><td>0</td><td>1</td><td>14</td></tr>
+              <tr><th scope="row"><code>js</code></th><td>0</td><td>0</td><td>0</td><td>14</td><td>14</td></tr>
+              <tr><th scope="row"><code>fullJdk</code></th><td>4</td><td>8</td><td>0</td><td>1</td><td>13</td></tr>
+              <tr><th scope="row"><code>privateConstructors</code></th><td>11</td><td>2</td><td>0</td><td>0</td><td>13</td></tr>
+              <tr><th scope="row"><code>arithmetic</code></th><td>8</td><td>4</td><td>0</td><td>0</td><td>12</td></tr>
+              <tr><th scope="row"><code>branching</code></th><td>11</td><td>1</td><td>0</td><td>0</td><td>12</td></tr>
+              <tr><th scope="row"><code>elvis</code></th><td>10</td><td>2</td><td>0</td><td>0</td><td>12</td></tr>
+              <tr><th scope="row"><code>inlineArgsInPlace</code></th><td>4</td><td>8</td><td>0</td><td>0</td><td>12</td></tr>
+              <tr><th scope="row"><code>lower</code></th><td>2</td><td>10</td><td>0</td><td>0</td><td>12</td></tr>
+              <tr><th scope="row"><code>parametersMetadata</code></th><td>0</td><td>12</td><td>0</td><td>0</td><td>12</td></tr>
+              <tr><th scope="row"><code>typeMapping</code></th><td>8</td><td>4</td><td>0</td><td>0</td><td>12</td></tr>
+              <tr><th scope="row"><code>localClass</code></th><td>5</td><td>5</td><td>0</td><td>1</td><td>11</td></tr>
+              <tr><th scope="row"><code>nameBasedDestructuring</code></th><td>1</td><td>10</td><td>0</td><td>0</td><td>11</td></tr>
+              <tr><th scope="row"><code>polymorphicSignature</code></th><td>2</td><td>9</td><td>0</td><td>0</td><td>11</td></tr>
+              <tr><th scope="row"><code>richErrors</code></th><td>1</td><td>10</td><td>0</td><td>0</td><td>11</td></tr>
+              <tr><th scope="row"><code>synchronized</code></th><td>5</td><td>6</td><td>0</td><td>0</td><td>11</td></tr>
+              <tr><th scope="row"><code>mangling</code></th><td>3</td><td>7</td><td>0</td><td>0</td><td>10</td></tr>
+              <tr><th scope="row"><code>notNullAssertions</code></th><td>1</td><td>9</td><td>0</td><td>0</td><td>10</td></tr>
+              <tr><th scope="row"><code>sameFileInSourceAndDependencies</code></th><td>2</td><td>7</td><td>0</td><td>1</td><td>10</td></tr>
+              <tr><th scope="row"><code>toArray</code></th><td>0</td><td>10</td><td>0</td><td>0</td><td>10</td></tr>
+              <tr><th scope="row"><code>destructuringDeclInLambdaParam</code></th><td>1</td><td>8</td><td>0</td><td>0</td><td>9</td></tr>
+              <tr><th scope="row"><code>exceptions</code></th><td>8</td><td>0</td><td>0</td><td>1</td><td>9</td></tr>
+              <tr><th scope="row"><code>jvmPackageName</code></th><td>4</td><td>5</td><td>0</td><td>0</td><td>9</td></tr>
+              <tr><th scope="row"><code>object</code></th><td>7</td><td>2</td><td>0</td><td>0</td><td>9</td></tr>
+              <tr><th scope="row"><code>sealed</code></th><td>6</td><td>3</td><td>0</td><td>0</td><td>9</td></tr>
+              <tr><th scope="row"><code>jdk</code></th><td>1</td><td>7</td><td>0</td><td>0</td><td>8</td></tr>
+              <tr><th scope="row"><code>propertyCallableReference</code></th><td>1</td><td>7</td><td>0</td><td>0</td><td>8</td></tr>
+              <tr><th scope="row"><code>serialization</code></th><td>4</td><td>4</td><td>0</td><td>0</td><td>8</td></tr>
+              <tr><th scope="row"><code>ktype</code></th><td>0</td><td>7</td><td>0</td><td>0</td><td>7</td></tr>
+              <tr><th scope="row"><code>nonLocalReturns</code></th><td>1</td><td>6</td><td>0</td><td>0</td><td>7</td></tr>
+              <tr><th scope="row"><code>size</code></th><td>0</td><td>0</td><td>0</td><td>7</td><td>7</td></tr>
+              <tr><th scope="row"><code>typeInfo</code></th><td>3</td><td>4</td><td>0</td><td>0</td><td>7</td></tr>
+              <tr><th scope="row"><code>associatedObjects</code></th><td>0</td><td>0</td><td>0</td><td>6</td><td>6</td></tr>
+              <tr><th scope="row"><code>checkcastOptimization</code></th><td>2</td><td>2</td><td>0</td><td>2</td><td>6</td></tr>
+              <tr><th scope="row"><code>companion</code></th><td>0</td><td>6</td><td>0</td><td>0</td><td>6</td></tr>
+              <tr><th scope="row"><code>devirtualization</code></th><td>3</td><td>3</td><td>0</td><td>0</td><td>6</td></tr>
+              <tr><th scope="row"><code>topLevelPrivate</code></th><td>3</td><td>3</td><td>0</td><td>0</td><td>6</td></tr>
+              <tr><th scope="row"><code>unaryOp</code></th><td>4</td><td>0</td><td>0</td><td>2</td><td>6</td></tr>
+              <tr><th scope="row"><code>unitConversion</code></th><td>2</td><td>4</td><td>0</td><td>0</td><td>6</td></tr>
+              <tr><th scope="row"><code>const</code></th><td>0</td><td>5</td><td>0</td><td>0</td><td>5</td></tr>
+              <tr><th scope="row"><code>dataObjects</code></th><td>3</td><td>2</td><td>0</td><td>0</td><td>5</td></tr>
+              <tr><th scope="row"><code>fieldRename</code></th><td>3</td><td>2</td><td>0</td><td>0</td><td>5</td></tr>
+              <tr><th scope="row"><code>interfaceCallsNCasts</code></th><td>3</td><td>2</td><td>0</td><td>0</td><td>5</td></tr>
+              <tr><th scope="row"><code>publishedApi</code></th><td>3</td><td>2</td><td>0</td><td>0</td><td>5</td></tr>
+              <tr><th scope="row"><code>storeStackBeforeInline</code></th><td>5</td><td>0</td><td>0</td><td>0</td><td>5</td></tr>
+              <tr><th scope="row"><code>underscoredTypeArguments</code></th><td>4</td><td>1</td><td>0</td><td>0</td><td>5</td></tr>
+              <tr><th scope="row"><code>collectionLiteralsInAnnotations</code></th><td>3</td><td>1</td><td>0</td><td>0</td><td>4</td></tr>
+              <tr><th scope="row"><code>deadCodeElimination</code></th><td>4</td><td>0</td><td>0</td><td>0</td><td>4</td></tr>
+              <tr><th scope="row"><code>exclExcl</code></th><td>4</td><td>0</td><td>0</td><td>0</td><td>4</td></tr>
+              <tr><th scope="row"><code>inlineClass</code></th><td>3</td><td>1</td><td>0</td><td>0</td><td>4</td></tr>
+              <tr><th scope="row"><code>mixedNamedPosition</code></th><td>2</td><td>2</td><td>0</td><td>0</td><td>4</td></tr>
+              <tr><th scope="row"><code>objectExpression</code></th><td>3</td><td>1</td><td>0</td><td>0</td><td>4</td></tr>
+              <tr><th scope="row"><code>optimizations</code></th><td>2</td><td>2</td><td>0</td><td>0</td><td>4</td></tr>
+              <tr><th scope="row"><code>cycles</code></th><td>3</td><td>0</td><td>0</td><td>0</td><td>3</td></tr>
+              <tr><th scope="row"><code>differentDependencyVersion</code></th><td>0</td><td>1</td><td>0</td><td>2</td><td>3</td></tr>
+              <tr><th scope="row"><code>external</code></th><td>0</td><td>3</td><td>0</td><td>0</td><td>3</td></tr>
+              <tr><th scope="row"><code>nothingValue</code></th><td>2</td><td>1</td><td>0</td><td>0</td><td>3</td></tr>
+              <tr><th scope="row"><code>smap</code></th><td>0</td><td>3</td><td>0</td><td>0</td><td>3</td></tr>
+              <tr><th scope="row"><code>constructor</code></th><td>1</td><td>1</td><td>0</td><td>0</td><td>2</td></tr>
+              <tr><th scope="row"><code>dataflow</code></th><td>2</td><td>0</td><td>0</td><td>0</td><td>2</td></tr>
+              <tr><th scope="row"><code>instructions</code></th><td>2</td><td>0</td><td>0</td><td>0</td><td>2</td></tr>
+              <tr><th scope="row"><code>jsCode</code></th><td>0</td><td>0</td><td>0</td><td>2</td><td>2</td></tr>
+              <tr><th scope="row"><code>kclass</code></th><td>1</td><td>1</td><td>0</td><td>0</td><td>2</td></tr>
+              <tr><th scope="row"><code>literals</code></th><td>2</td><td>0</td><td>0</td><td>0</td><td>2</td></tr>
+              <tr><th scope="row"><code>private</code></th><td>0</td><td>2</td><td>0</td><td>0</td><td>2</td></tr>
+              <tr><th scope="row"><code>recursiveRawTypes</code></th><td>2</td><td>0</td><td>0</td><td>0</td><td>2</td></tr>
+              <tr><th scope="row"><code>suppressions</code></th><td>1</td><td>1</td><td>0</td><td>0</td><td>2</td></tr>
+              <tr><th scope="row"><code>throws</code></th><td>0</td><td>2</td><td>0</td><td>0</td><td>2</td></tr>
+              <tr><th scope="row"><code>(suite root)</code></th><td>0</td><td>0</td><td>0</td><td>1</td><td>1</td></tr>
+              <tr><th scope="row"><code>builtins</code></th><td>0</td><td>0</td><td>0</td><td>1</td><td>1</td></tr>
+              <tr><th scope="row"><code>char</code></th><td>0</td><td>0</td><td>0</td><td>1</td><td>1</td></tr>
+              <tr><th scope="row"><code>compatibility</code></th><td>1</td><td>0</td><td>0</td><td>0</td><td>1</td></tr>
+              <tr><th scope="row"><code>correctFrontendCode</code></th><td>1</td><td>0</td><td>0</td><td>0</td><td>1</td></tr>
+              <tr><th scope="row"><code>debugExperience</code></th><td>0</td><td>0</td><td>0</td><td>1</td><td>1</td></tr>
+              <tr><th scope="row"><code>deprecated</code></th><td>0</td><td>1</td><td>0</td><td>0</td><td>1</td></tr>
+              <tr><th scope="row"><code>equivalentCalls</code></th><td>1</td><td>0</td><td>0</td><td>0</td><td>1</td></tr>
+              <tr><th scope="row"><code>expression</code></th><td>1</td><td>0</td><td>0</td><td>0</td><td>1</td></tr>
+              <tr><th scope="row"><code>inheritance</code></th><td>0</td><td>0</td><td>0</td><td>1</td><td>1</td></tr>
+              <tr><th scope="row"><code>inlineStdlib</code></th><td>0</td><td>1</td><td>0</td><td>0</td><td>1</td></tr>
+              <tr><th scope="row"><code>jsName</code></th><td>0</td><td>0</td><td>0</td><td>1</td><td>1</td></tr>
+              <tr><th scope="row"><code>klib</code></th><td>1</td><td>0</td><td>0</td><td>0</td><td>1</td></tr>
+              <tr><th scope="row"><code>localEscapeAnalysis</code></th><td>0</td><td>1</td><td>0</td><td>0</td><td>1</td></tr>
+              <tr><th scope="row"><code>nameClashes</code></th><td>1</td><td>0</td><td>0</td><td>0</td><td>1</td></tr>
+              <tr><th scope="row"><code>objectIntrinsics</code></th><td>0</td><td>1</td><td>0</td><td>0</td><td>1</td></tr>
+              <tr><th scope="row"><code>propertyAccess</code></th><td>1</td><td>0</td><td>0</td><td>0</td><td>1</td></tr>
+              <tr><th scope="row"><code>returnInExpressionBody</code></th><td>1</td><td>0</td><td>0</td><td>0</td><td>1</td></tr>
+              <tr><th scope="row"><code>rtti</code></th><td>1</td><td>0</td><td>0</td><td>0</td><td>1</td></tr>
+              <tr><th scope="row"><code>stringTrim</code></th><td>1</td><td>0</td><td>0</td><td>0</td><td>1</td></tr>
+              <tr><th scope="row"><code>trailingComma</code></th><td>1</td><td>0</td><td>0</td><td>0</td><td>1</td></tr>
+              <tr><th scope="row"><code>wasm-annotations</code></th><td>0</td><td>0</td><td>0</td><td>1</td><td>1</td></tr>
+            </tbody>
+          </table></div>
+      </details>
+    </section>
+    <section class="card stack" aria-labelledby="perf-verification-heading">
+      <h2 id="perf-verification-heading">Compile time, launch time and JAR size</h2>
+      <p class="muted">Median build and launch times in milliseconds. Both compilers wrote thin JARs. Programs ran on the same JVM with <code>-Xverify:all</code> and the same external Kotlin stdlib. Cold compiler measurements include process startup. A speedup is shown for matching outputs. These measurements cover standalone files.</p>
+      <div class="scroll-x"><table class="verification-table" aria-label="JVM example build, execution and artifact comparison">
+            <thead>
+              <tr><th scope="col">Workload</th><th scope="col">Rust compile (ms)</th><th scope="col">Kotlin cold (ms)</th><th scope="col">Kotlin warm (ms)</th><th scope="col">Cold speedup</th><th scope="col">Rust launch (ms)</th><th scope="col">Kotlin launch (ms)</th><th scope="col">Rust JAR (bytes)</th><th scope="col">Kotlin JAR (bytes)</th><th scope="col">Output check</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row"><a href="examples/01_hello_world/main.kt">Hello World</a></th><td>1.59</td><td>5,349.75</td><td>195.60</td><td>3,362×</td><td>114.61</td><td>112.93</td><td>928</td><td>1,253</td><td>Stdout matched</td></tr>
+              <tr><th scope="row"><a href="examples/02_control_flow/main.kt">Control flow</a></th><td>1.35</td><td>5,220.91</td><td>254.81</td><td>3,866×</td><td>114.01</td><td>151.42</td><td>1,667</td><td>1,806</td><td>Stdout matched</td></tr>
+              <tr><th scope="row"><a href="examples/03_classes_and_interfaces/main.kt">Classes and interfaces</a></th><td>1.54</td><td>5,794.82</td><td>246.95</td><td>3,763×</td><td>132.77</td><td>188.58</td><td>2,920</td><td>3,583</td><td>Stdout matched</td></tr>
+              <tr><th scope="row"><a href="examples/04_lambdas_and_collections/main.kt">Lambdas and collections</a></th><td>1.51</td><td>5,890.70</td><td>256.32</td><td>3,910×</td><td>145.38</td><td>214.24</td><td>2,524</td><td>2,714</td><td>Stdout matched</td></tr>
+              <tr><th scope="row"><a href="examples/05_coroutines/main.kt">Coroutine example</a></th><td>1.31</td><td>5,803.71</td><td>177.28</td><td>4,431×</td><td>133.15</td><td>155.30</td><td>933</td><td>1,456</td><td>Stdout matched</td></tr>
+              <tr><th scope="row"><a href="samples/hello.kt">Sample Hello</a></th><td>1.55</td><td>5,910.52</td><td>168.77</td><td>3,802×</td><td>123.76</td><td>169.50</td><td>891</td><td>1,321</td><td>Stdout matched</td></tr>
+              <tr><th scope="row"><a href="benches/compute_benchmark.kt">Compute benchmark</a></th><td>2.18</td><td>6,627.58</td><td>819.84</td><td>3,036×</td><td>684.77</td><td>520.90</td><td>11,749</td><td>10,062</td><td>5 checksum sets matched</td></tr>
+            </tbody>
+          </table></div>
+      <p class="muted">Each workload used five cold Rust builds, three cold Kotlin CLI builds and five independent JVM launches per compiler. Warm Kotlin measurements use five invocations in an existing JVM after three warmups per workload.</p>
+      <h3>Compiler process memory</h3>
+      <p class="muted">Maximum resident set size in MiB from one extra cold build per compiler and workload, measured with GNU <code>time</code>.</p>
+      <div class="scroll-x"><table class="verification-table" aria-label="Compiler process peak resident memory">
+            <thead>
+              <tr><th scope="col">Workload</th><th scope="col">Rust (MiB)</th><th scope="col">Kotlin (MiB)</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">Hello World</th><td>3.6</td><td>511.0</td></tr>
+              <tr><th scope="row">Compute benchmark</th><td>4.0</td><td>478.1</td></tr>
+            </tbody>
+          </table></div>
+    </section>
+
+    <section class="card stack" aria-labelledby="compute-verification-heading">
+      <h2 id="compute-verification-heading">Compute kernel execution</h2>
+      <p class="muted">5/5 kernel checksums matched across all launches. Kernel times are measured inside the program. The total is the median of the program's per-run totals and includes reporting between kernels.</p>
+      <div class="scroll-x"><table class="verification-table" aria-label="Compute runtime and checksum comparison">
+            <thead>
+              <tr><th scope="col">Kernel</th><th scope="col">Rust JAR (ms)</th><th scope="col">Kotlin JAR (ms)</th><th scope="col">Matching checksum</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">alu</th><td>90.27</td><td>83.99</td><td><code>850514577:3659208163</code></td></tr>
+              <tr><th scope="row">memory</th><td>110.73</td><td>113.72</td><td><code>3257893589:564826105</code></td></tr>
+              <tr><th scope="row">sieve</th><td>37.84</td><td>37.58</td><td><code>348513:838596693108</code></td></tr>
+              <tr><th scope="row">matrix</th><td>18.91</td><td>17.19</td><td><code>398131200</code></td></tr>
+              <tr><th scope="row">fractal</th><td>223.30</td><td>57.66</td><td><code>58365:12353477</code></td></tr>
+              <tr><th scope="row">Total</th><td>568.70</td><td>362.50</td><td>—</td></tr>
+            </tbody>
+          </table></div>
+      <p class="muted">Inputs: 20 million ALU iterations, 10 million memory iterations, 1,048,576 array entries, sieve limit 5,000,000, 192×192 matrix, and 640×360 fractal at 192 max iterations.</p>
+    </section>
+
+    <section class="card stack" id="verification-method" aria-labelledby="verification-method-heading">
+      <h2 id="verification-method-heading">Run details</h2>
+      <p>Official fixture checkout <code>4d6b8c789063</code>. Rust release built from the working tree based on <code>852d51f</code> with local changes. JVM Temurin OpenJDK 27.0.1.1+4 under WSL x86_64.</p>
+      <p>Rust native fixtures used <code>build --fast</code>, eight workers, a 15-second timeout per compile or JVM invocation, and isolated JVM class loaders for reusable cases. The test harness used <code>javac</code> for Java source fixtures and existing Kotlin 2.5.0 runtime libraries. Kotlin compilation used Rust K3 without invoking <code>kotlinc</code>. The sweep took 169.3 seconds.</p>
+      <details>
+        <summary>Commands and binary fingerprint</summary>
+        <div class="scroll-x"><pre>cd rustk3
+cargo build --release --offline
+cargo test --workspace --offline
+cd ..
+python3 rustk3/tools/test_upstream_jvm.py box boxJvm \
+  --engine rust --kotlin-root kotlin --compiler rustk3/target/release/k3 \
+  --java "$JAVA_HOME/bin/java" --kotlin-home "$KOTLIN_HOME" \
+  --reuse-jvm --jobs 8 --timeout 15 --report rust-jvm.json
+
+Rust release binary SHA-256
+2ee36b7dad66e4ee90edbe7eb302660d6b325ccfe5752055d96aff3f7d947b05</pre></div>
+      </details>
+      <p class="muted">The archived syntax/PSI run and project workflow example were not repeated in this native verification. The current <code>k3 test</code> project command can invoke <code>kotlinc</code>, so it is outside this native-only run.</p>
+    </section>
+
+    <details class="card archive" id="historical-report">
+      <summary>Historical report · 6,208 single-file fixtures</summary>
+      <p class="note-box">Archived comparison on a different fixture selection and compiler build. The historical compile timing includes mixed test outcomes and different worker counts. Its cold example timings and JAR footprints compare Kotlin’s bundled runtime against thin Rust artifacts. PSI, Zig and project workflow figures below are historical.</p>
+      <div class="stack">
     <!-- HEADER -->
     <header class="card">
       <div class="header-top">
         <div>
           <div class="badges" style="margin-bottom:4px">
-            <h1>Kotlin3 (<code style="color:var(--chart-1)">rustk3 v0.9.0</code>) Official Benchmark Report</h1>
-            <span class="badge badge-ok">0% kotlinc fallback</span>
+            <h2>Archived compiler benchmark</h2>
+            <span class="badge badge-muted">Historical measurements</span>
           </div>
           <p class="muted">
             All 6,208 eligible single-file JVM tests from official <code>JetBrains/kotlin</code> (<code>codegen/box/</code>) + 771 <code>psi/</code> syntax tests + repo examples &amp; compute workloads verified on OpenJDK 27 <code>-Xverify:all</code>.
@@ -393,7 +738,6 @@
           <span class="badge"><code>kotlinc 2.5.0</code></span>
           <span class="badge"><code>rustk3 --fast</code></span>
           <span class="badge badge-muted"><code>zigk3</code> skipped</span>
-          <button id="theme-toggle" class="theme-btn" type="button">Light Mode</button>
         </div>
       </div>
 
@@ -760,6 +1104,9 @@
       <span>Source: <code>fix_summary.md</code> &middot; Official <code>JetBrains/kotlin</code> <code>master @ 4d6b8c789063</code></span>
       <span>OpenJDK 27.0.1.1+4 <code>-Xverify:all</code> &middot; 100% offline self-contained report</span>
     </footer>
+      </div>
+    </details>
+
   </div>
 
   <div id="tooltip"></div>

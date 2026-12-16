@@ -4,6 +4,32 @@ All notable changes to **Kotlin3 (`k3`)** are documented here.
 
 ---
 
+## 🚀 [0.10.0] — Coroutines, Reflection, Multi-File Program Lowering & Upstream JVM Harness
+
+### 🔥 Major Additions & Upgrades (`rustk3/`)
+- **New `k3_jvm` Backend Subsystems**:
+  - [`coroutines.rs`](rustk3/crates/k3_jvm/src/coroutines.rs) — Native coroutine / `suspend` lowering & state-machine support (`coroutines`: `221 / 650` across `box` + `boxJvm`).
+  - [`reflection.rs`](rustk3/crates/k3_jvm/src/reflection.rs) — Reflection runtime & descriptor emission (`reflection`: `87 / 812`).
+  - [`range_runtime.rs`](rustk3/crates/k3_jvm/src/range_runtime.rs) — Dedicated range & progression runtime (`ranges`: `721 / 860`).
+  - [`program.rs`](rustk3/crates/k3_jvm/src/program.rs) — Multi-file / multi-module dependency graph, cycle detection, and cross-package compilation (`multiplatform`: `164 / 282`, `compileKotlinAgainstKotlin`: `58 / 158`).
+  - [`java_class.rs`](rustk3/crates/k3_jvm/src/java_class.rs) — Java `.class` inspection & interop support (`javaInterop`: `59 / 132`).
+- **Expanded Codegen, CLI & Syntax**: Significant upgrades across `k3_jvm/src/codegen.rs`, `classfile.rs`, `bytecode.rs`, `k3_cli/src/runner.rs`, `main.rs`, `k3_syntax/src/parser.rs`, `ast.rs`, `k3_fir/src/resolution.rs`, and `k3_ir/src/fir2ir.rs`.
+- **Upstream JVM Verification Tools (`rustk3/tools/`)**: Added `test_upstream_jvm.py`, `official_jvm.py`, `native_java.py`, and `jvm_runtime.py` for running full upstream `JetBrains/kotlin` `box` + `boxJvm` fixture sweeps.
+
+### 📊 Verified Benchmark Results ([`benchmark_report.html`](benchmark_report.html) — 13 Dec 2026)
+- **Full Upstream JVM Codegen Fixture Sweep (`box` + `boxJvm`, `11,174` selected `.kt` files, native JARs verified with `-Xverify:all`)**:
+  - **`box`**: **`4,029`** passed / `3,505` failed / `335` skipped (`7,869` selected).
+  - **`boxJvm`**: **`877`** passed / `2,390` failed / `38` skipped (`3,305` selected).
+  - **Total**: **`4,906 / 11,174` (`43.9%`) passed** (`5,895` failed, `373` skipped).
+- **Standalone Thin-JAR Compile Speed (7 matched workloads vs `kotlinc 2.5.0`)**:
+  - **Cold compile speedup**: **`3,036×–4,431×`** (`1.31–2.18 ms` vs `5,221–6,628 ms`).
+  - **Warm compile speedup**: **`109×–376×`** (vs `169–820 ms` in-JVM `kotlinc`).
+  - **Peak compiler RSS memory**: **`3.6–4.0 MiB`** vs **`478–511 MiB`** (`kotlinc`).
+- **Rust Workspace Unit Tests**: **`31 / 31` passed**.
+- **Repository Hygiene**: Excluded both local official Kotlin clones (`kotlin/` and `k3/`), `rustk3/target/`, and `__pycache__/` in [`.gitignore`](.gitignore).
+
+---
+
 ## 🚀 [0.9.0] — `rustk3` Official Kotlin 2.5 Compiler Overhaul & Visual Benchmark Suite
 
 ### 🔥 Major Compiler Upgrades (`rustk3/`)

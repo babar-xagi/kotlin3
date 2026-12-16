@@ -606,6 +606,7 @@ impl<'a> FirResolver<'a> {
                 if is_nullable { f.make_nullable() } else { f }
             }
             TypeRef::Nullable { inner, .. } => self.resolve_type_ref(inner).make_nullable(),
+            TypeRef::DefinitelyNotNull { inner, .. } => self.resolve_type_ref(inner).unwrap_nullable().clone(),
         }
     }
 

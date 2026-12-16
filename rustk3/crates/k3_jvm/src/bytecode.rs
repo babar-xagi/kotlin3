@@ -136,6 +136,7 @@ pub mod op {
     pub const IF_ACMPEQ: u8 = 0xa5;
     pub const IF_ACMPNE: u8 = 0xa6;
     pub const GOTO: u8 = 0xa7;
+    pub const GOTO_W: u8 = 0xc8;
     pub const IRETURN: u8 = 0xac;
     pub const LRETURN: u8 = 0xad;
     pub const FRETURN: u8 = 0xae;
@@ -411,6 +412,14 @@ impl CodeBuilder {
         let offset = (target_pc as i32 - branch_pc as i32) as i16;
         self.code.push(opcode);
         self.emit_i16(offset);
+    }
+
+    pub fn emit_goto_w(&mut self, target_pc: usize) {
+        self.max_branch_target = self.max_branch_target.max(target_pc);
+        let offset = target_pc as i32 - self.pc() as i32;
+        self.code.push(op::GOTO_W);
+        self.code.extend_from_slice(&offset.to_be_bytes());
+        self.last_was_terminator = true;
     }
 
     pub fn emit_invoke_interface(&mut self, cp_idx: u16, arg_slots_plus_this: u8) {

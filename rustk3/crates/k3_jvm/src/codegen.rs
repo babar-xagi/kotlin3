@@ -7,6 +7,18 @@ use k3_syntax::fast_hash::FastMap;
 use k3_syntax::TokenKind;
 use std::fmt;
 
+#[path = "program.rs"]
+mod program;
+#[path = "coroutines.rs"]
+mod coroutines;
+#[path = "reflection.rs"]
+mod reflection;
+#[path = "java_class.rs"]
+mod java_class;
+#[path = "range_runtime.rs"]
+mod range_runtime;
+pub use program::{JvmModule, JvmSource, compile_modules, compile_modules_with_java};
+
 #[derive(Clone, Debug)]
 pub struct CodegenError {
     pub message: String,
@@ -20,7 +32,7 @@ impl fmt::Display for CodegenError {
 
 impl std::error::Error for CodegenError {}
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct TypeInfo {
     jvm: JvmType,
     desc: String,
@@ -116,15 +128,32 @@ impl TypeInfo {
 struct LocalVar {
     slot: u16,
     info: TypeInfo,
+    cell: bool,
 }
 
-#[derive(Clone, Debug)]
+impl LocalVar {
+    fn storage_jvm(&self) -> JvmType {
+        if self.cell { JvmType::Ref } else { self.info.jvm }
+    }
+
+    fn storage_desc(&self) -> &str {
+        if self.cell { "[Ljava/lang/Object;" } else { &self.info.desc }
+    }
+
+    fn storage_type(&self) -> TypeInfo {
+        if self.cell { TypeInfo::array_of(JvmType::Ref) } else { self.info.clone() }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct MethodSig {
     name: String,
     desc: String,
     params: Vec<TypeInfo>,
     param_names: Vec<String>,
     param_defaults: Vec<Option<ExprId>>,
+    linked_defaults: Option<Vec<bool>>,
+    reflected_parameters: Vec<Option<String>>,
     vararg_idx: Option<usize>,
     ret: TypeInfo,
     has_receiver: bool,
@@ -134,15 +163,46 @@ struct MethodSig {
     owner_internal: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+impl MethodSig {
+    fn reified_signature(&self) -> Option<Self> {
+        if self.reflected_parameters.iter().all(Option::is_none) {
+            return None;
+        }
+        let mut specialized = self.clone();
+        specialized.name.push_str("$k3Reified");
+        for name in self.reflected_parameters.iter().flatten() {
+            specialized.params.push(TypeInfo::reference("kotlin/reflect/KType"));
+            specialized.param_names.push(format!("$k3type${name}"));
+        }
+        specialized.reflected_parameters.clear();
+        specialized.desc = JvmCompiler::build_desc(&specialized.params, &specialized.ret);
+        Some(specialized)
+    }
+
+    fn default_name(&self) -> String {
+        if self.name == "<init>" { "$k3NewDefault".to_owned() }
+        else { format!("{}$k3Default", self.name) }
+    }
+
+    fn default_desc(&self) -> String {
+        let mut params = self.params.clone();
+        params.extend((0..self.param_names.len().div_ceil(32))
+            .map(|_| TypeInfo::primitive(JvmType::Int, "I")));
+        JvmCompiler::build_desc(&params, &self.ret)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct FieldSig {
+    owner_internal: Option<String>,
+    extension_receiver: Option<TypeInfo>,
     name: String,
     info: TypeInfo,
     has_getter: bool,
     has_setter: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct ClassMeta {
     name: String,
     internal_name: String,
@@ -157,6 +217,7 @@ struct ClassMeta {
     ctor_desc: String,
     ctor_params: Vec<FieldSig>,
     ctor_defaults: Vec<Option<ExprId>>,
+    linked_ctor_defaults: Option<Vec<bool>>,
     ctor_vararg_idx: Option<usize>,
     secondary_ctors: Vec<(String, Vec<TypeInfo>, Vec<String>, Vec<Option<ExprId>>)>,
     fields: Vec<FieldSig>,
@@ -164,7 +225,27 @@ struct ClassMeta {
     enum_entries: Vec<String>,
     companion_internal: Option<String>,
     companion_name: Option<String>,
-    decl_id: DeclId,
+    decl_id: Option<DeclId>,
+}
+
+impl ClassMeta {
+    fn constructor_signature(&self) -> MethodSig {
+        MethodSig {
+            name: "<init>".to_owned(),
+            desc: self.ctor_desc.clone(),
+            params: self.ctor_params.iter().map(|parameter| parameter.info.clone()).collect(),
+            param_names: self.ctor_params.iter().map(|parameter| parameter.name.clone()).collect(),
+            param_defaults: self.ctor_defaults.clone(),
+            linked_defaults: self.linked_ctor_defaults.clone(),
+            reflected_parameters: Vec::new(),
+            vararg_idx: self.ctor_vararg_idx,
+            ret: TypeInfo::reference(&self.internal_name),
+            has_receiver: false,
+            is_static: false,
+            is_abstract: false,
+            owner_internal: Some(self.internal_name.clone()),
+        }
+    }
 }
 
 struct LoopTarget {
@@ -176,76 +257,135 @@ struct LoopTarget {
 
 pub fn compile_to_jar(
     file: &KtFile<'_>,
-    fir: &FirModule,
+    _fir: &FirModule,
     main_class_base: Option<&str>,
 ) -> Result<Vec<u8>, CodegenError> {
-    let pkg = file.str(file.package_name);
-    let pkg_prefix = if pkg.is_empty() {
+    let name = main_class_base.or_else(|| file.jvm_name.map(|name| file.str(name)));
+    let mut compiler = JvmCompiler::new(file, name.unwrap_or("MainKt"));
+    compiler.collect_declarations();
+    let main_class = compiler.main_internal.replace('/', ".");
+    let entries = compiler.emit_classes(false)?;
+    Ok(build_jar_bytes(&entries, Some(&main_class)))
+}
+
+fn is_expect_declaration(file: &KtFile<'_>, id: DeclId) -> bool {
+    let modifiers = match file.decl(id) {
+        Declaration::Function(function) => function.modifiers,
+        Declaration::Property(property) => property.modifiers,
+        Declaration::Class(class) => class.modifiers,
+        Declaration::TypeAlias(alias) => alias.modifiers,
+    };
+    file.modifiers(modifiers).iter().any(|modifier| modifier.kind == TokenKind::Expect)
+}
+
+fn package_prefix(file: &KtFile<'_>) -> String {
+    let package = file.str(file.package_name);
+    if package.is_empty() {
         String::new()
     } else {
-        format!("{}/", pkg.replace('.', "/"))
-    };
-    let base = main_class_base.unwrap_or("MainKt");
-    let main_internal = format!("{pkg_prefix}{base}");
-    let main_class_dot = main_internal.replace('/', ".");
-
-    let mut compiler = JvmCompiler {
-        file,
-        fir,
-        pkg_prefix,
-        main_internal: main_internal.clone(),
-        type_aliases: FastMap::default(),
-        type_params_stack: Vec::new(),
-        classes: FastMap::default(),
-        classes_by_internal: FastMap::default(),
-        top_fns: FastMap::default(),
-        top_props: FastMap::default(),
-        extra_main_methods: Vec::new(),
-        entries: Vec::new(),
-        emitted_classes: FastMap::default(),
-        lambda_counter: 0,
-        anon_counter: 0,
-        needs_int_range_cls: false,
-    };
-
-    compiler.collect_declarations();
-    compiler.compile_user_classes()?;
-    let main_bytes = compiler.compile_main_class()?;
-    if compiler.needs_int_range_cls {
-        compiler.emit_k3_int_range_class();
+        format!("{}/", package.replace('.', "/"))
     }
-
-    let mut jar_entries = Vec::with_capacity(1 + compiler.entries.len());
-    jar_entries.push(JarEntry {
-        name: format!("{main_internal}.class"),
-        data: main_bytes,
-    });
-    jar_entries.extend(compiler.entries);
-
-    Ok(build_jar_bytes(&jar_entries, Some(&main_class_dot)))
 }
 
 struct JvmCompiler<'a> {
     file: &'a KtFile<'a>,
-    #[allow(dead_code)]
-    fir: &'a FirModule,
     pkg_prefix: String,
     main_internal: String,
     type_aliases: FastMap<String, TypeId>,
-    type_params_stack: Vec<FastMap<String, TypeInfo>>,
+    linked_type_aliases: FastMap<String, TypeInfo>,
+    type_params_stack: Vec<FastMap<String, (TypeInfo, bool)>>,
     classes: FastMap<String, ClassMeta>,
     classes_by_internal: FastMap<String, String>,
+    foreign_classes: FastMap<String, ClassMeta>,
+    java_static_fields: FastMap<(String, String), FieldSig>,
+    java_static_methods: FastMap<(String, String), Vec<MethodSig>>,
     top_fns: FastMap<String, Vec<MethodSig>>,
     top_props: FastMap<String, FieldSig>,
+    extension_props: FastMap<String, Vec<FieldSig>>,
+    declared_props: FastMap<DeclId, FieldSig>,
+    qualified_functions: FastMap<String, Vec<MethodSig>>,
+    qualified_properties: FastMap<String, FieldSig>,
     extra_main_methods: Vec<(u16, String, String, CodeAttr)>,
     entries: Vec<JarEntry>,
     emitted_classes: FastMap<String, ()>,
     lambda_counter: usize,
     anon_counter: usize,
+    anonymous_captures: FastMap<String, Vec<(String, LocalVar)>>,
+    needs_coroutine_adapters: bool,
     needs_int_range_cls: bool,
+    needs_long_range_cls: bool,
+    needs_char_range_cls: bool,
+    needs_floating_range_cls: bool,
+    needs_comparable_range_cls: bool,
+    emit_linkage: bool,
+    emit_expect: bool,
 }
 
 impl<'a> JvmCompiler<'a> {
+    fn new(file: &'a KtFile<'a>, base: &str) -> Self {
+        let pkg_prefix = package_prefix(file);
+        let main_internal = format!("{pkg_prefix}{base}");
+        Self {
+            file,
+            pkg_prefix,
+            main_internal,
+            type_aliases: FastMap::default(),
+            linked_type_aliases: FastMap::default(),
+            type_params_stack: Vec::new(),
+            classes: FastMap::default(),
+            classes_by_internal: FastMap::default(),
+            foreign_classes: FastMap::default(),
+            java_static_fields: FastMap::default(),
+            java_static_methods: FastMap::default(),
+            top_fns: FastMap::default(),
+            top_props: FastMap::default(),
+            extension_props: FastMap::default(),
+            declared_props: FastMap::default(),
+            qualified_functions: FastMap::default(),
+            qualified_properties: FastMap::default(),
+            extra_main_methods: Vec::new(),
+            entries: Vec::new(),
+            emitted_classes: FastMap::default(),
+            lambda_counter: 0,
+            anon_counter: 0,
+            anonymous_captures: FastMap::default(),
+            needs_coroutine_adapters: false,
+            needs_int_range_cls: false,
+            needs_long_range_cls: false,
+            needs_char_range_cls: false,
+            needs_floating_range_cls: false,
+            needs_comparable_range_cls: false,
+            emit_linkage: false,
+            emit_expect: true,
+        }
+    }
+
+    fn emit_classes(mut self, emit_linkage: bool) -> Result<Vec<JarEntry>, CodegenError> {
+        self.emit_linkage = emit_linkage;
+        self.compile_user_classes()?;
+        let data = self.compile_main_class(emit_linkage)?;
+        if self.needs_coroutine_adapters {
+            self.emit_coroutine_adapters();
+        }
+        if self.needs_int_range_cls {
+            self.emit_progression_class(JvmType::Int);
+        }
+        if self.needs_long_range_cls {
+            self.emit_progression_class(JvmType::Long);
+        }
+        if self.needs_char_range_cls {
+            self.emit_progression_class(JvmType::Char);
+        }
+        if self.needs_floating_range_cls {
+            self.emit_closed_range_class("K3FloatingRange", JvmType::Double);
+        }
+        if self.needs_comparable_range_cls {
+            self.emit_closed_range_class("K3ComparableRange", JvmType::Ref);
+        }
+        self.entries.push(JarEntry { name: format!("{}.class", self.main_internal), data });
+        Ok(self.entries)
+    }
+
     fn push_type_params(&mut self, tps: TypeParamSlice) {
         let mut map = FastMap::default();
         for tp in self.file.type_params(tps) {
@@ -254,7 +394,8 @@ impl<'a> JvmCompiler<'a> {
                 .upper_bound
                 .map(|b| self.type_ref_info(b))
                 .unwrap_or_else(|| TypeInfo::reference("java/lang/Object"));
-            map.insert(name, bound);
+            let nullable = tp.upper_bound.is_none_or(|bound| self.type_can_be_null(bound));
+            map.insert(name, (bound, nullable));
         }
         self.type_params_stack.push(map);
     }
@@ -265,11 +406,22 @@ impl<'a> JvmCompiler<'a> {
 
     fn lookup_type_param(&self, name: &str) -> Option<TypeInfo> {
         for frame in self.type_params_stack.iter().rev() {
-            if let Some(ti) = frame.get(name) {
-                return Some(ti.clone());
+            if let Some((info, _)) = frame.get(name) {
+                return Some(info.clone());
             }
         }
         None
+    }
+
+    fn type_can_be_null(&self, id: TypeId) -> bool {
+        match *self.file.type_ref(id) {
+            TypeRef::Nullable { .. } => true,
+            TypeRef::Simple { name, is_nullable, .. } => is_nullable || self.type_params_stack
+                .iter().rev().find_map(|frame| frame.get(self.file.str(name.name)))
+                .is_some_and(|(_, nullable)| *nullable),
+            TypeRef::Qualified { is_nullable, .. } => is_nullable,
+            _ => false,
+        }
     }
 
     fn resolve_class_meta(&self, internal: &str) -> Option<&ClassMeta> {
@@ -277,6 +429,7 @@ impl<'a> JvmCompiler<'a> {
             return self.classes.get(key);
         }
         self.classes.values().find(|m| m.internal_name == internal)
+            .or_else(|| self.foreign_classes.get(internal))
     }
 
     fn find_class_field(&self, internal: &str, field_name: &str) -> Option<(String, FieldSig)> {
@@ -298,11 +451,27 @@ impl<'a> JvmCompiler<'a> {
         None
     }
 
+    fn has_unambiguous_method(&self, owner: &str, name: &str) -> bool {
+        self.resolve_class_meta(owner)
+            .and_then(|class| class.methods.get(name))
+            .is_some_and(|methods| methods.len() == 1)
+    }
+
     fn find_class_method(
         &self,
         internal: &str,
         method_name: &str,
         arg_count: usize,
+    ) -> Option<(String, bool, MethodSig)> {
+        self.find_selected_method(internal, method_name,
+            |methods| Self::pick_overload(methods, arg_count, false))
+    }
+
+    fn find_selected_method(
+        &self,
+        internal: &str,
+        method_name: &str,
+        select: impl for<'b> Fn(&'b [MethodSig]) -> Option<&'b MethodSig>,
     ) -> Option<(String, bool, MethodSig)> {
         let mut cur = internal.to_string();
         let mut depth = 0;
@@ -312,7 +481,7 @@ impl<'a> JvmCompiler<'a> {
                 break;
             };
             if let Some(list) = meta.methods.get(method_name) {
-                if let Some(sig) = Self::pick_overload(list, arg_count, false) {
+                if let Some(sig) = select(list) {
                     return Some((meta.internal_name.clone(), meta.is_interface, sig.clone()));
                 }
             }
@@ -320,7 +489,7 @@ impl<'a> JvmCompiler<'a> {
             for iface in &meta.interfaces {
                 if let Some(imeta) = self.resolve_class_meta(iface) {
                     if let Some(list) = imeta.methods.get(method_name) {
-                        if let Some(sig) = Self::pick_overload(list, arg_count, false) {
+                        if let Some(sig) = select(list) {
                             return Some((meta.internal_name.clone(), meta.is_interface, sig.clone()));
                         }
                     }
@@ -353,23 +522,176 @@ impl<'a> JvmCompiler<'a> {
             return Some(*s);
         }
         // Match considering defaults or varargs
-        if let Some(s) = pool.iter().find(|s| {
-            let total = s.params.len().saturating_sub(recv_off);
-            let req = s
-                .param_defaults
-                .iter()
-                .enumerate()
-                .filter(|(i, d)| d.is_none() && s.vararg_idx != Some(*i))
-                .count();
-            (arg_count >= req && arg_count <= total) || (s.vararg_idx.is_some() && arg_count >= req)
-        }) {
+        if let Some(s) = pool.iter().find(|s| Self::accepts_arity(s, arg_count, recv_off)) {
             return Some(*s);
         }
         pool.first().copied()
     }
 
+    fn pick_typed_overload<'b>(
+        list: &'b [MethodSig],
+        args: &[ValueArgument],
+        total_args: usize,
+        extension: bool,
+        guess: impl Fn(ExprId) -> TypeInfo,
+    ) -> Option<&'b MethodSig> {
+        let fallback = Self::pick_overload(list, total_args, extension);
+        if list.len() < 2 || args.len() != total_args || args.is_empty()
+            || args.iter().any(|argument| argument.name.is_some() || argument.is_spread)
+        {
+            return fallback;
+        }
+        let hints: Vec<_> = args.iter().map(|argument| guess(argument.value)).collect();
+        if hints.iter().any(|hint| hint.desc == "Ljava/lang/Object;" || hint.is_never) {
+            return fallback;
+        }
+        let offset = usize::from(extension);
+        let mut compatible = list.iter().filter_map(|signature| {
+            if signature.has_receiver != extension || signature.vararg_idx.is_some()
+                || signature.params.len() != offset + total_args
+            {
+                return None;
+            }
+            let mut conversions = 0;
+            for (value, parameter) in hints.iter().zip(&signature.params[offset..]) {
+                if value.desc != parameter.desc {
+                    if parameter.desc != "Ljava/lang/Object;" {
+                        return None;
+                    }
+                    conversions += 1;
+                }
+            }
+            Some((conversions, signature))
+        });
+        let Some((mut score, mut chosen)) = compatible.next() else {
+            return fallback;
+        };
+        let mut tied = false;
+        for (conversions, signature) in compatible {
+            if conversions < score {
+                score = conversions;
+                chosen = signature;
+                tied = false;
+            } else if conversions == score {
+                tied = true;
+            }
+        }
+        if tied { fallback } else { Some(chosen) }
+    }
+
+    fn accepts_arity(sig: &MethodSig, arg_count: usize, receiver_offset: usize) -> bool {
+        let total = sig.params.len().saturating_sub(receiver_offset);
+        let required = sig.param_defaults.iter().enumerate()
+            .filter(|(index, default)| default.is_none() && sig.vararg_idx != Some(*index)
+                && !sig.linked_defaults.as_ref().is_some_and(|defaults| defaults[*index]))
+            .count();
+        arg_count >= required && (arg_count <= total || sig.vararg_idx.is_some())
+    }
+
+    fn qualified_name(&self, expression: ExprId, locals: &[FastMap<String, LocalVar>]) -> Option<String> {
+        match *self.file.expr(expression) {
+            Expr::Ident(identifier) => {
+                let name = self.file.str(identifier.name);
+                (!locals.iter().any(|scope| scope.contains_key(name))
+                    && !self.top_props.contains_key(name) && !self.classes.contains_key(name))
+                    .then(|| name.to_owned())
+            }
+            Expr::MemberAccess { receiver, member, is_safe: false, .. } => {
+                let namespace = self.qualified_name(receiver, locals)?;
+                Some(format!("{namespace}.{}", self.file.str(member.name)))
+            }
+            _ => None,
+        }
+    }
+
+    fn namespace_member(&self, receiver: ExprId, member: &str, locals: &[FastMap<String, LocalVar>]) -> Option<String> {
+        self.qualified_name(receiver, locals).map(|prefix| format!("{prefix}.{member}"))
+    }
+
+    fn qualified_class(&self, name: &str) -> Option<&ClassMeta> {
+        self.resolve_class_meta(&name.replace('.', "/"))
+    }
+
+    fn java_class_qualifier(
+        &self, expression: ExprId, locals: &[FastMap<String, LocalVar>],
+    ) -> Option<&ClassMeta> {
+        match *self.file.expr(expression) {
+            Expr::Ident(id) => {
+                let name = self.file.str(id.name);
+                if locals.iter().any(|scope| scope.contains_key(name)) || self.top_props.contains_key(name) {
+                    return None;
+                }
+                self.classes.get(name)
+            }
+            Expr::MemberAccess { receiver, member, is_safe: false, .. } => {
+                let name = self.file.str(member.name);
+                if let Some(outer) = self.java_class_qualifier(receiver, locals) {
+                    return self.resolve_class_meta(&format!("{}${name}", outer.internal_name));
+                }
+                let name = self.qualified_name(expression, locals)?;
+                self.qualified_class(&name)
+            }
+            _ => None,
+        }
+    }
+
+    fn java_static_member<'b, T>(
+        &'b self, receiver: ExprId, name: &str, locals: &[FastMap<String, LocalVar>],
+        members: &'b FastMap<(String, String), T>,
+    ) -> Option<(&'b ClassMeta, &'b T)> {
+        if members.is_empty() {
+            return None;
+        }
+        let mut class = self.java_class_qualifier(receiver, locals)?;
+        for _ in 0..32 {
+            if let Some(member) = members.get(&(class.internal_name.clone(), name.to_owned())) {
+                return Some((class, member));
+            }
+            class = self.resolve_class_meta(&class.super_internal)?;
+        }
+        None
+    }
+
+    fn nullable_alias_type(&self, target: &TypeInfo, nullable: bool) -> TypeInfo {
+        if nullable && target.is_primitive() {
+            let name = match target.jvm {
+                JvmType::Boolean => "Boolean",
+                JvmType::Byte => "Byte",
+                JvmType::Short => "Short",
+                JvmType::Char => "Char",
+                JvmType::Int => "Int",
+                JvmType::Long => "Long",
+                JvmType::Float => "Float",
+                JvmType::Double => "Double",
+                _ => return target.clone(),
+            };
+            self.name_to_type_info(name, true)
+        } else {
+            target.clone()
+        }
+    }
+
+    fn class_for_name(&self, name: &str) -> Option<&ClassMeta> {
+        if let Some(class) = self.classes.get(name) {
+            return Some(class);
+        }
+        let alias = self.type_aliases.get(name).map(|&target| self.type_ref_info(target))
+            .or_else(|| self.linked_type_aliases.get(name).cloned())?;
+        self.resolve_class_meta(alias.internal_class.as_deref()?)
+    }
+
     fn type_ref_info(&self, tid: TypeId) -> TypeInfo {
         self.type_ref_info_depth(tid, 0)
+    }
+
+    fn qualified_type_name(&self, tid: TypeId) -> Option<String> {
+        match *self.file.type_ref(tid) {
+            TypeRef::Simple { name, .. } => Some(self.file.str(name.name).to_owned()),
+            TypeRef::Qualified { qualifier, name, .. } => {
+                Some(format!("{}.{}", self.qualified_type_name(qualifier)?, self.file.str(name.name)))
+            }
+            _ => None,
+        }
     }
 
     fn type_ref_info_depth(&self, tid: TypeId, depth: usize) -> TypeInfo {
@@ -389,11 +711,11 @@ impl<'a> JvmCompiler<'a> {
                     return TypeInfo::array_of(JvmType::Ref);
                 }
                 if let Some(&alias_target) = self.type_aliases.get(raw) {
-                    let mut ti = self.type_ref_info_depth(alias_target, depth + 1);
-                    if is_nullable && ti.is_primitive() {
-                        ti = self.name_to_type_info(raw, true);
-                    }
-                    return ti;
+                    let target = self.type_ref_info_depth(alias_target, depth + 1);
+                    return self.nullable_alias_type(&target, is_nullable);
+                }
+                if let Some(info) = self.linked_type_aliases.get(raw) {
+                    return self.nullable_alias_type(info, is_nullable);
                 }
                 self.name_to_type_info(raw, is_nullable)
             }
@@ -404,6 +726,14 @@ impl<'a> JvmCompiler<'a> {
                 ..
             } => {
                 let seg = self.file.str(name.name);
+                if let Some(name) = self.qualified_type_name(tid) {
+                    if let Some(found) = self.qualified_class(&name) {
+                        return TypeInfo::reference(&found.internal_name);
+                    }
+                    if let Some(info) = self.linked_type_aliases.get(&name) {
+                        return self.nullable_alias_type(info, is_nullable);
+                    }
+                }
                 // Check nested class `Outer.Inner` -> `Outer$Inner`
                 if let TypeRef::Simple { name: qname, .. } = *self.file.type_ref(qualifier) {
                     let qraw = self.file.str(qname.name);
@@ -423,8 +753,12 @@ impl<'a> JvmCompiler<'a> {
                 self.name_to_type_info(seg, is_nullable)
             }
             TypeRef::Function { .. } => TypeInfo::reference("java/util/function/Function"),
+            TypeRef::DefinitelyNotNull { inner, .. } => self.type_ref_info_depth(inner, depth + 1),
             TypeRef::Nullable { inner, .. } => {
                 let t = self.type_ref_info_depth(inner, depth + 1);
+                if t.jvm == JvmType::Void {
+                    return TypeInfo::reference("kotlin/Unit");
+                }
                 if t.is_primitive() {
                     let boxed = MethodGen::boxed_internal_name(&t);
                     TypeInfo {
@@ -445,6 +779,11 @@ impl<'a> JvmCompiler<'a> {
     fn name_to_type_info(&self, name: &str, nullable: bool) -> TypeInfo {
         if let Some(tp) = self.lookup_type_param(name) {
             return tp;
+        }
+        if matches!(name, "Result" | "Continuation" | "CoroutineContext" | "KClass" | "KType" | "KTypeParameter" | "KTypeProjection")
+            && let Some(class) = self.classes.get(name)
+        {
+            return TypeInfo::reference(&class.internal_name);
         }
         if nullable {
             return match name {
@@ -512,7 +851,8 @@ impl<'a> JvmCompiler<'a> {
                     nullable_prim: Some(JvmType::Boolean),
                     is_never: false,
                 },
-                "Unit" | "Nothing" => TypeInfo::reference("java/lang/Object"),
+                "Unit" => TypeInfo::reference("kotlin/Unit"),
+                "Nothing" => TypeInfo::reference("java/lang/Object"),
                 _ => self.name_to_type_info(name, false),
             };
         }
@@ -587,7 +927,23 @@ impl<'a> JvmCompiler<'a> {
             "ArithmeticException" => TypeInfo::reference("java/lang/ArithmeticException"),
             "NumberFormatException" => TypeInfo::reference("java/lang/NumberFormatException"),
             "Class" => TypeInfo::reference("java/lang/Class"),
-            "IntRange" | "IntProgression" => TypeInfo::reference(&format!("{}K3IntRange", self.pkg_prefix)),
+            "KCallable" | "KFunction" | "KProperty" | "KProperty0" | "KProperty1"
+            | "KMutableProperty0" | "KMutableProperty1" | "KParameter" =>
+                TypeInfo::reference(&format!("kotlin/reflect/{name}")),
+            "KClass" => TypeInfo::reference("kotlin/reflect/KClass"),
+            "Continuation" => TypeInfo::reference(coroutines::CONTINUATION),
+            "CoroutineContext" => TypeInfo::reference(coroutines::CONTEXT),
+            "EmptyCoroutineContext" => TypeInfo::reference("kotlin/coroutines/EmptyCoroutineContext"),
+            "Result" => TypeInfo::reference("java/lang/Object"),
+            "CoroutineStackFrame" => TypeInfo::reference("kotlin/coroutines/jvm/internal/CoroutineStackFrame"),
+            "KType" => TypeInfo::reference("kotlin/reflect/KType"),
+            "KClassifier" => TypeInfo::reference("kotlin/reflect/KClassifier"),
+            "KTypeProjection" => TypeInfo::reference("kotlin/reflect/KTypeProjection"),
+            "KTypeParameter" => TypeInfo::reference("kotlin/reflect/KTypeParameter"),
+            "KVariance" => TypeInfo::reference("kotlin/reflect/KVariance"),
+            "IntRange" | "IntProgression" => self.progression_type(JvmType::Int),
+            "LongRange" | "LongProgression" => self.progression_type(JvmType::Long),
+            "CharRange" | "CharProgression" => self.progression_type(JvmType::Char),
             other => {
                 if let Some(cm) = self.classes.get(other) {
                     TypeInfo::reference(&cm.internal_name)
@@ -643,6 +999,7 @@ impl<'a> JvmCompiler<'a> {
             ctor_desc: "()V".to_string(),
             ctor_params: Vec::new(),
             ctor_defaults: Vec::new(),
+            linked_ctor_defaults: None,
             ctor_vararg_idx: None,
             secondary_ctors: Vec::new(),
             fields: Vec::new(),
@@ -650,7 +1007,7 @@ impl<'a> JvmCompiler<'a> {
             enum_entries: Vec::new(),
             companion_internal: None,
             companion_name: None,
-            decl_id: did,
+            decl_id: Some(did),
         };
         self.classes_by_internal.insert(internal_name, key_name.clone());
         self.classes.insert(key_name.clone(), meta);
@@ -708,6 +1065,7 @@ impl<'a> JvmCompiler<'a> {
                 } else if matches!(
                     sup_int.as_str(),
                     "java/lang/Comparable" | "java/lang/Iterable" | "java/util/Iterator"
+                        | coroutines::CONTINUATION | "kotlin/coroutines/jvm/internal/CoroutineStackFrame"
                 ) {
                     interfaces.push(sup_int.clone());
                 }
@@ -736,6 +1094,8 @@ impl<'a> JvmCompiler<'a> {
             }
             let fname = self.file.str(p.name.name).to_string();
             let fs = FieldSig {
+                owner_internal: None,
+                extension_receiver: None,
                 name: fname,
                 info: info.clone(),
                 has_getter: false,
@@ -766,6 +1126,8 @@ impl<'a> JvmCompiler<'a> {
                         .unwrap_or_else(|| TypeInfo::reference("java/lang/Object"));
                     if !fields.iter().any(|f| f.name == pname) {
                         fields.push(FieldSig {
+                            owner_internal: None,
+                            extension_receiver: None,
                             name: pname,
                             info,
                             has_getter: p.getter.is_some(),
@@ -846,6 +1208,8 @@ impl<'a> JvmCompiler<'a> {
                     params,
                     param_names,
                     param_defaults,
+                    linked_defaults: None,
+                    reflected_parameters: Vec::new(),
                     vararg_idx,
                     ret,
                     has_receiver: f.receiver_type.is_some(),
@@ -869,6 +1233,8 @@ impl<'a> JvmCompiler<'a> {
                     params: Vec::new(),
                     param_names: Vec::new(),
                     param_defaults: Vec::new(),
+                    linked_defaults: None,
+                    reflected_parameters: Vec::new(),
                     vararg_idx: None,
                     ret: cp.info.clone(),
                     has_receiver: false,
@@ -888,6 +1254,8 @@ impl<'a> JvmCompiler<'a> {
                 params: copy_params,
                 param_names: copy_names,
                 param_defaults: copy_defs,
+                linked_defaults: None,
+                reflected_parameters: Vec::new(),
                 vararg_idx: None,
                 ret: copy_ret,
                 has_receiver: false,
@@ -921,6 +1289,7 @@ impl<'a> JvmCompiler<'a> {
             ctor_desc,
             ctor_params,
             ctor_defaults,
+            linked_ctor_defaults: None,
             ctor_vararg_idx,
             secondary_ctors,
             fields,
@@ -928,7 +1297,7 @@ impl<'a> JvmCompiler<'a> {
             enum_entries,
             companion_internal,
             companion_name,
-            decl_id: did,
+            decl_id: Some(did),
         };
         self.classes.insert(key_name.clone(), updated.clone());
         if parent_prefix.is_some() {
@@ -948,8 +1317,62 @@ impl<'a> JvmCompiler<'a> {
         self.pop_type_params();
     }
 
+    fn extension_property(&self, name: &str, receiver: &TypeInfo) -> Option<&FieldSig> {
+        let properties = self.extension_props.get(name)?;
+        let mut compatible = None;
+        for property in properties.iter().rev() {
+            let expected = property.extension_receiver.as_ref()?;
+            if expected.desc == receiver.desc {
+                return Some(property);
+            }
+            if compatible.is_none() && (Some(expected.jvm) == receiver.nullable_prim
+                || (expected.jvm == JvmType::Ref && receiver.jvm == JvmType::Ref))
+            {
+                compatible = Some(property);
+            }
+        }
+        compatible
+    }
+
+    fn property_value_type(&self, property: &PropertyDecl, receiver: Option<&TypeInfo>) -> TypeInfo {
+        property.type_ref.map(|typ| self.type_ref_info(typ))
+            .or_else(|| property.initializer.map(|expr| self.guess_expr_type(expr)))
+            .or_else(|| {
+                let Some(FunctionBody::Expr(expr)) = property.getter else { return None };
+                let mut locals = FastMap::default();
+                if let Some(info) = receiver {
+                    locals.insert("this".to_owned(), LocalVar { slot: 0, info: info.clone(), cell: false });
+                }
+                Some(self.guess_expr_type_with_ctx(expr, &[locals], None, 0))
+            })
+            .unwrap_or_else(|| TypeInfo::reference("java/lang/Object"))
+    }
+
+    fn record_property(&mut self, id: DeclId, name: String, property: FieldSig) {
+        if let Some(receiver) = property.extension_receiver.as_ref() {
+            let list = self.extension_props.entry(name).or_default();
+            if let Some(existing) = list.iter_mut().find(|candidate| {
+                candidate.owner_internal == property.owner_internal
+                    && candidate.extension_receiver.as_ref() == Some(receiver)
+            }) {
+                *existing = property.clone();
+            } else {
+                list.push(property.clone());
+            }
+        } else {
+            self.top_props.insert(name, property.clone());
+        }
+        self.declared_props.insert(id, property);
+    }
+
+    fn emitted_declarations(&self) -> Vec<DeclId> {
+        self.file.decl_ids(self.file.declarations).iter().copied()
+            .filter(|&id| self.emit_expect || !is_expect_declaration(self.file, id))
+            .collect()
+    }
+
     fn collect_declarations(&mut self) {
-        let decls = self.file.decl_ids(self.file.declarations).to_vec();
+        let decls = self.emitted_declarations();
 
         // Pass 0: typealiases & class skeletons (including nested classes & companion objects)
         for &did in &decls {
@@ -969,26 +1392,21 @@ impl<'a> JvmCompiler<'a> {
         for &did in &decls {
             if let Declaration::Property(p) = *self.file.decl(did) {
                 let pname = self.file.str(p.name.name).to_string();
-                let info = p
-                    .type_ref
-                    .map(|t| self.type_ref_info(t))
-                    .or_else(|| p.initializer.map(|e| self.guess_expr_type(e)))
-                    .or_else(|| {
-                        p.getter.and_then(|gb| match gb {
-                            FunctionBody::Expr(e) => Some(self.guess_expr_type(e)),
-                            _ => None,
-                        })
-                    })
-                    .unwrap_or_else(|| TypeInfo::reference("java/lang/Object"));
-                self.top_props.insert(
-                    pname.clone(),
-                    FieldSig {
-                        name: pname,
-                        info,
-                        has_getter: p.getter.is_some(),
-                        has_setter: p.setter.is_some(),
-                    },
-                );
+                self.push_type_params(p.type_params);
+                // Initialized companion extensions have a static backing field.
+                let receiver = p.receiver_type
+                    .filter(|_| p.initializer.is_none())
+                    .map(|receiver| self.type_ref_info(receiver));
+                let info = self.property_value_type(&p, receiver.as_ref());
+                self.record_property(did, pname.clone(), FieldSig {
+                    owner_internal: Some(self.main_internal.clone()),
+                    extension_receiver: receiver,
+                    name: pname,
+                    info,
+                    has_getter: p.getter.is_some(),
+                    has_setter: p.setter.is_some(),
+                });
+                self.pop_type_params();
             }
         }
 
@@ -1000,9 +1418,10 @@ impl<'a> JvmCompiler<'a> {
         }
 
         // Pass 3: register top-level functions (2 passes so single-expr functions calling each other infer return types!)
+        let linked_functions = self.top_fns.clone();
         for pass in 0..2 {
             if pass == 1 {
-                self.top_fns.clear();
+                self.top_fns.clone_from(&linked_functions);
             }
             for &did in &decls {
                 if let Declaration::Function(f) = *self.file.decl(did) {
@@ -1036,12 +1455,12 @@ impl<'a> JvmCompiler<'a> {
                     let recv_off = usize::from(f.receiver_type.is_some());
                     if f.receiver_type.is_some() {
                         if let Some(rp) = params.first() {
-                            param_locals.insert("this".to_string(), LocalVar { slot: 0, info: rp.clone() });
+                            param_locals.insert("this".to_string(), LocalVar { slot: 0, info: rp.clone(), cell: false });
                         }
                     }
                     for (pi, pn) in param_names.iter().enumerate() {
                         if let Some(pt) = params.get(pi + recv_off) {
-                            param_locals.insert(pn.clone(), LocalVar { slot: 0, info: pt.clone() });
+                            param_locals.insert(pn.clone(), LocalVar { slot: 0, info: pt.clone(), cell: false });
                         }
                     }
                     let ret = f
@@ -1061,6 +1480,14 @@ impl<'a> JvmCompiler<'a> {
                         params,
                         param_names,
                         param_defaults,
+                        linked_defaults: None,
+                        reflected_parameters: if f.is_inline {
+                            self.file.type_params(f.type_params).iter().map(|param| {
+                                param.is_reified.then(|| self.file.str(param.name.name).to_owned())
+                            }).collect()
+                        } else {
+                            Vec::new()
+                        },
                         vararg_idx,
                         ret,
                         has_receiver: f.receiver_type.is_some(),
@@ -1077,19 +1504,11 @@ impl<'a> JvmCompiler<'a> {
                 for &did in &decls {
                     if let Declaration::Property(p) = *self.file.decl(did) {
                         if p.type_ref.is_none() {
-                            let pname = self.file.str(p.name.name).to_string();
-                            let info = p
-                                .initializer
-                                .map(|e| self.guess_expr_type(e))
-                                .or_else(|| {
-                                    p.getter.and_then(|gb| match gb {
-                                        FunctionBody::Expr(e) => Some(self.guess_expr_type(e)),
-                                        _ => None,
-                                    })
-                                })
-                                .unwrap_or_else(|| TypeInfo::reference("java/lang/Object"));
-                            if let Some(entry) = self.top_props.get_mut(&pname) {
-                                entry.info = info;
+                            if let Some(mut property) = self.declared_props.get(&did).cloned() {
+                                self.push_type_params(p.type_params);
+                                property.info = self.property_value_type(&p, property.extension_receiver.as_ref());
+                                self.pop_type_params();
+                                self.record_property(did, property.name.clone(), property);
                             }
                         }
                     }
@@ -1237,26 +1656,34 @@ impl<'a> JvmCompiler<'a> {
                         TypeInfo::reference("java/util/Set")
                     }
                     "StringBuilder" => TypeInfo::reference("java/lang/StringBuilder"),
+                    "Continuation" if !self.top_fns.contains_key("Continuation") =>
+                        TypeInfo::reference(coroutines::CONTINUATION),
+                    "typeOf" if !self.top_fns.contains_key("typeOf") => TypeInfo::reference("kotlin/reflect/KType"),
                     "buildString" => TypeInfo::reference("java/lang/String"),
                     "println" | "print" | "repeat" | "assertEquals" | "assertNotEquals"
                     | "assertTrue" | "assertFalse" | "assertNull" | "assertNotNull"
                     | "require" | "check" | "assert" => TypeInfo::void(),
                     "error" | "TODO" | "fail" => TypeInfo::never(),
                     name => {
-                        if let Some(cls) = self.classes.get(name) {
+                        if let Some(cls) = self.class_for_name(name) {
                             TypeInfo::reference(&cls.internal_name)
                         } else if let Some(ti) = this_internal {
-                            if let Some((_, _, msig)) = self.find_class_method(ti, name, args.len()) {
+                            if let Some((_, _, msig)) = self.find_selected_method(ti, name, |methods| {
+                            Self::pick_typed_overload(methods, self.file.args(args), args.len(), false,
+                                |expr| self.guess_expr_type_with_ctx(expr, locals, this_internal, depth + 1))
+                        }) {
                                 msig.ret
                             } else if let Some(list) = self.top_fns.get(name) {
-                                Self::pick_overload(list, args.len(), false)
+                                Self::pick_typed_overload(list, self.file.args(args), args.len(), false,
+                                    |expr| self.guess_expr_type_with_ctx(expr, locals, this_internal, depth + 1))
                                     .map(|s| s.ret.clone())
                                     .unwrap_or_else(|| TypeInfo::reference("java/lang/Object"))
                             } else {
                                 TypeInfo::reference("java/lang/Object")
                             }
                         } else if let Some(list) = self.top_fns.get(name) {
-                            Self::pick_overload(list, args.len(), false)
+                            Self::pick_typed_overload(list, self.file.args(args), args.len(), false,
+                                    |expr| self.guess_expr_type_with_ctx(expr, locals, this_internal, depth + 1))
                                 .map(|s| s.ret.clone())
                                 .unwrap_or_else(|| TypeInfo::reference("java/lang/Object"))
                         } else {
@@ -1268,13 +1695,47 @@ impl<'a> JvmCompiler<'a> {
                     receiver, member, ..
                 } => {
                     let mname = self.file.str(member.name);
+                    if mname == "forName" && matches!(*self.file.expr(receiver), Expr::Ident(id)
+                        if self.file.str(id.name) == "Class") && !self.classes.contains_key("Class")
+                    {
+                        return TypeInfo::reference("java/lang/Class");
+                    }
+                    if let Some((_, methods)) = self.java_static_member(receiver, mname, locals, &self.java_static_methods) {
+                        if let Some(signature) = Self::pick_typed_overload(methods, self.file.args(args), args.len(), false,
+                            |expr| self.guess_expr_type_with_ctx(expr, locals, this_internal, depth + 1)) {
+                            return signature.ret.clone();
+                        }
+                    }
+                    if let Some(qualified) = self.namespace_member(receiver, mname, locals) {
+                        if let Some(overloads) = self.qualified_functions.get(&qualified) {
+                            if let Some(signature) = Self::pick_typed_overload(overloads, self.file.args(args), args.len(), false,
+                                |expr| self.guess_expr_type_with_ctx(expr, locals, this_internal, depth + 1)) {
+                                return signature.ret.clone();
+                            }
+                        }
+                        if let Some(class) = self.qualified_class(&qualified) {
+                            return TypeInfo::reference(&class.internal_name);
+                        }
+                    }
                     let recv_t = self.guess_expr_type_with_ctx(receiver, locals, this_internal, depth + 1);
                     if let Some(ref cls_int) = recv_t.internal_class {
-                        if let Some((_, _, msig)) = self.find_class_method(cls_int, mname, args.len()) {
+                        if let Some((_, _, msig)) = self.find_selected_method(cls_int, mname, |methods| {
+                            Self::pick_typed_overload(methods, self.file.args(args), args.len(), false,
+                                |expr| self.guess_expr_type_with_ctx(expr, locals, this_internal, depth + 1))
+                        }) {
                             return msig.ret;
                         }
                     }
+                    if matches!(mname, "first" | "single") && args.is_empty()
+                        && matches!(recv_t.internal_class.as_deref(), Some("java/util/Collection" | "java/util/List"))
+                        && let Some(element) = reflection::reflected_element(self.file, receiver)
+                    {
+                        return element;
+                    }
                     match mname {
+                        "createCoroutine" => TypeInfo::reference(coroutines::CONTINUATION),
+                        "startCoroutine" | "resume" | "resumeWithException" | "resumeWith" => TypeInfo::void(),
+                        "exceptionOrNull" => TypeInfo::reference("java/lang/Throwable"),
                         "toIntOrNull" => self.name_to_type_info("Int", true),
                         "toLongOrNull" => self.name_to_type_info("Long", true),
                         "toInt" | "length" | "size" | "floorDiv" | "indexOf" | "lastIndexOf"
@@ -1301,15 +1762,15 @@ impl<'a> JvmCompiler<'a> {
                         "append" | "appendLine" if recv_t.desc == "Ljava/lang/StringBuilder;" => {
                             TypeInfo::reference("java/lang/StringBuilder")
                         }
-                        "map" | "filter" | "toList" | "toMutableList" | "split" => {
+                        "map" | "filter" | "toList" | "toMutableList" | "split" | "sortedBy" | "sortedByDescending" => {
                             TypeInfo::reference("java/util/List")
                         }
-                        "downTo" | "until" | "step" => {
-                            TypeInfo::reference(&format!("{}K3IntRange", self.pkg_prefix))
+                        "downTo" | "until" if args.len() == 1 => {
+                            let bound = self.guess_expr_type_with_ctx(
+                                self.file.args(args)[0].value, locals, this_internal, depth + 1);
+                            self.progression_type(Self::progression_kind(recv_t.jvm, bound.jvm))
                         }
-                        "reversed" if recv_t.internal_class.as_deref().is_some_and(|c| c.ends_with("K3IntRange")) => {
-                            recv_t
-                        }
+                        "reversed" | "step" if Self::progression_element(&recv_t).is_some() => recv_t,
                         "fold" if !args.is_empty() => {
                             self.guess_expr_type_with_ctx(self.file.args(args)[0].value, locals, this_internal, depth + 1)
                         }
@@ -1331,10 +1792,29 @@ impl<'a> JvmCompiler<'a> {
                 receiver, member, ..
             } => {
                 let mname = self.file.str(member.name);
+                if let Some((_, field)) = self.java_static_member(receiver, mname, locals, &self.java_static_fields) {
+                    return field.info.clone();
+                }
+                if let Some(qualified) = self.namespace_member(receiver, mname, locals) {
+                    if let Some(property) = self.qualified_properties.get(&qualified) {
+                        return property.info.clone();
+                    }
+                }
+                let reflected_receiver = self.guess_expr_type_with_ctx(receiver, locals, this_internal, depth + 1);
+                if let Some(property) = reflection::property(&reflected_receiver, mname) {
+                    return property.result_type();
+                }
+                if mname == "context" && self.is_continuation(&reflected_receiver) {
+                    return TypeInfo::reference(coroutines::CONTEXT);
+                }
+                if mname == "javaClass" {
+                    return TypeInfo::reference("java/lang/Class");
+                }
                 match mname {
                     "length" | "size" | "lastIndex" | "code" | "ordinal" => {
                         TypeInfo::primitive(JvmType::Int, "I")
                     }
+                    "indices" => self.progression_type(JvmType::Int),
                     "name" => TypeInfo::reference("java/lang/String"),
                     _ => {
                         if let Expr::Ident(rid) = *self.file.expr(receiver) {
@@ -1369,11 +1849,14 @@ impl<'a> JvmCompiler<'a> {
                                 _ => {}
                             }
                         }
-                        let rt = self.guess_expr_type_with_ctx(receiver, locals, this_internal, depth + 1);
+                        let rt = reflected_receiver;
                         if let Some(ref cls_int) = rt.internal_class {
                             if let Some((_, fs)) = self.find_class_field(cls_int, mname) {
                                 return fs.info;
                             }
+                        }
+                        if let Some(property) = self.extension_property(mname, &rt) {
+                            return property.info.clone();
                         }
                         TypeInfo::reference("java/lang/Object")
                     }
@@ -1405,7 +1888,9 @@ impl<'a> JvmCompiler<'a> {
                 | BinaryOp::In
                 | BinaryOp::NotIn => TypeInfo::primitive(JvmType::Boolean, "Z"),
                 BinaryOp::RangeTo | BinaryOp::RangeUntil => {
-                    TypeInfo::reference(&format!("{}K3IntRange", self.pkg_prefix))
+                    let lt = self.guess_expr_type_with_ctx(left, locals, this_internal, depth + 1);
+                    let rt = self.guess_expr_type_with_ctx(right, locals, this_internal, depth + 1);
+                    self.range_value_type(&lt, &rt)
                 }
                 BinaryOp::Elvis => {
                     let lt = self.guess_expr_type_with_ctx(left, locals, this_internal, depth + 1);
@@ -1474,6 +1959,7 @@ impl<'a> JvmCompiler<'a> {
                     self.guess_expr_type_with_ctx(operand, locals, this_internal, depth + 1)
                 }
             }
+            Expr::CallableRef { is_class_ref: true, .. } => TypeInfo::reference("kotlin/reflect/KClass"),
             Expr::Lambda { .. } | Expr::AnonymousFun { .. } | Expr::CallableRef { .. } => {
                 TypeInfo::reference("java/util/function/Function")
             }
@@ -1621,13 +2107,33 @@ impl<'a> JvmCompiler<'a> {
     }
 
     fn compile_user_classes(&mut self) -> Result<(), CodegenError> {
-        let decl_ids = self.file.decl_ids(self.file.declarations).to_vec();
+        let decl_ids = self.emitted_declarations();
         for did in decl_ids {
             if let Declaration::Class(c) = *self.file.decl(did) {
                 self.compile_class_recursive(did, c, None)?;
             }
         }
         Ok(())
+    }
+
+    fn inner_class_access(&self, class: &ClassDecl) -> u16 {
+        let access = if self.has_mod(class.modifiers, TokenKind::Private) {
+            ACC_PRIVATE
+        } else if self.has_mod(class.modifiers, TokenKind::Protected) {
+            ACC_PROTECTED
+        } else {
+            ACC_PUBLIC
+        };
+        let kind = match class.kind {
+            ClassKind::Interface => ACC_INTERFACE | ACC_ABSTRACT,
+            ClassKind::AnnotationClass => ACC_INTERFACE | ACC_ABSTRACT | 0x2000,
+            ClassKind::EnumClass => ACC_FINAL | 0x4000,
+            _ if self.has_mod(class.modifiers, TokenKind::Abstract) => ACC_ABSTRACT,
+            _ if self.has_mod(class.modifiers, TokenKind::Open) => 0,
+            _ => ACC_FINAL,
+        };
+        let static_flag = if self.has_mod(class.modifiers, TokenKind::Inner) { 0 } else { ACC_STATIC };
+        access | kind | static_flag
     }
 
     fn compile_class_recursive(
@@ -1661,6 +2167,20 @@ impl<'a> JvmCompiler<'a> {
         let mut cf = ClassFileBuilder::new(&meta.internal_name, &meta.super_internal, flags);
         for iface in &meta.interfaces {
             cf.add_interface(iface);
+        }
+
+        self.emit_class_signature(&mut cf, &c, &meta);
+        if let Some(outer) = parent_prefix.and_then(|parent| self.classes.get(parent)) {
+            cf.add_inner_class(&meta.internal_name, &outer.internal_name, &short_name, self.inner_class_access(&c));
+        }
+        for &member in self.file.decl_ids(c.members) {
+            if let Declaration::Class(child) = self.file.decl(member) {
+                let name = self.file.str(child.name.name);
+                let key = format!("{key_name}${name}");
+                if let Some(nested) = self.classes.get(&key) {
+                    cf.add_inner_class(&nested.internal_name, &meta.internal_name, name, self.inner_class_access(child));
+                }
+            }
         }
 
         // Static field for `companion object` on outer class
@@ -1754,6 +2274,7 @@ impl<'a> JvmCompiler<'a> {
                             local_fns: FastMap::default(),
                             this_internal: None,
                             ret_info: &void_ret,
+                            tail_call: None,
                         };
                         for (ai, arg) in eargs.iter().enumerate() {
                             let got = mg.emit_expr(arg.value)?;
@@ -1834,7 +2355,7 @@ impl<'a> JvmCompiler<'a> {
                     "this".to_string(),
                     LocalVar {
                         slot: 0,
-                        info: TypeInfo::reference(&meta.internal_name),
+                        info: TypeInfo::reference(&meta.internal_name), cell: false
                     },
                 );
                 let mut next_slot = 1u16;
@@ -1843,14 +2364,14 @@ impl<'a> JvmCompiler<'a> {
                         "$enum$name".to_string(),
                         LocalVar {
                             slot: 1,
-                            info: TypeInfo::reference("java/lang/String"),
+                            info: TypeInfo::reference("java/lang/String"), cell: false
                         },
                     );
                     locals[0].insert(
                         "$enum$ordinal".to_string(),
                         LocalVar {
                             slot: 2,
-                            info: TypeInfo::primitive(JvmType::Int, "I"),
+                            info: TypeInfo::primitive(JvmType::Int, "I"), cell: false
                         },
                     );
                     next_slot = 3;
@@ -1863,7 +2384,7 @@ impl<'a> JvmCompiler<'a> {
                         cp.name.clone(),
                         LocalVar {
                             slot: s,
-                            info: cp.info.clone(),
+                            info: cp.info.clone(), cell: false
                         },
                     );
                     param_slots.push((s, cp.clone()));
@@ -1910,6 +2431,7 @@ impl<'a> JvmCompiler<'a> {
                             local_fns: FastMap::default(),
                             this_internal: Some(meta.internal_name.clone()),
                             ret_info: &void_ret,
+                            tail_call: None,
                         };
                         let param_types: Vec<TypeInfo> =
                             sm.ctor_params.iter().map(|f| f.info.clone()).collect();
@@ -1940,6 +2462,7 @@ impl<'a> JvmCompiler<'a> {
                             local_fns: FastMap::default(),
                             this_internal: Some(meta.internal_name.clone()),
                             ret_info: &void_ret,
+                            tail_call: None,
                         };
                         let mut desc = String::from("(");
                         for a in &super_args {
@@ -1987,6 +2510,7 @@ impl<'a> JvmCompiler<'a> {
                                     local_fns: FastMap::default(),
                                     this_internal: Some(meta.internal_name.clone()),
                                     ret_info: &void_ret,
+                                    tail_call: None,
                                 };
                                 mg.cb.emit_load(JvmType::Ref, 0);
                                 let got = mg.emit_expr(init_e)?;
@@ -2014,6 +2538,7 @@ impl<'a> JvmCompiler<'a> {
                         local_fns: FastMap::default(),
                         this_internal: Some(meta.internal_name.clone()),
                         ret_info: &void_ret,
+                        tail_call: None,
                     };
                     let _ = mg.emit_block(ib, false)?;
                 }
@@ -2041,14 +2566,14 @@ impl<'a> JvmCompiler<'a> {
                         "this".to_string(),
                         LocalVar {
                             slot: 0,
-                            info: TypeInfo::reference(&meta.internal_name),
+                            info: TypeInfo::reference(&meta.internal_name), cell: false
                         },
                     );
                     let mut next_slot = 1u16;
                     for (pn, pt) in snames.iter().zip(stypes.iter()) {
                         let s = next_slot;
                         next_slot += pt.jvm.slots().max(1);
-                        locals[0].insert(pn.clone(), LocalVar { slot: s, info: pt.clone() });
+                        locals[0].insert(pn.clone(), LocalVar { slot: s, info: pt.clone(), cell: false });
                     }
                     let mut max_locals = next_slot.max(4);
                     let mut loop_stack = Vec::new();
@@ -2067,6 +2592,7 @@ impl<'a> JvmCompiler<'a> {
                             local_fns: FastMap::default(),
                             this_internal: Some(meta.internal_name.clone()),
                             ret_info: &void_ret,
+                            tail_call: None,
                         };
                         mg.cb.emit_load(JvmType::Ref, 0);
                         let dargs = sc
@@ -2135,6 +2661,8 @@ impl<'a> JvmCompiler<'a> {
                         .find(|f| f.name == pname)
                         .cloned()
                         .unwrap_or(FieldSig {
+                            owner_internal: None,
+                            extension_receiver: None,
                             name: pname.clone(),
                             info: TypeInfo::reference("java/lang/Object"),
                             has_getter: p.getter.is_some(),
@@ -2147,6 +2675,8 @@ impl<'a> JvmCompiler<'a> {
                             params: Vec::new(),
                             param_names: Vec::new(),
                             param_defaults: Vec::new(),
+                            linked_defaults: None,
+                            reflected_parameters: Vec::new(),
                             vararg_idx: None,
                             ret: fs.info.clone(),
                             has_receiver: false,
@@ -2185,6 +2715,8 @@ impl<'a> JvmCompiler<'a> {
                                 .map(|id| self.file.str(id.name).to_string())
                                 .unwrap_or_else(|| "value".to_string())],
                             param_defaults: vec![None],
+                            linked_defaults: None,
+                            reflected_parameters: Vec::new(),
                             vararg_idx: None,
                             ret: TypeInfo::void(),
                             has_receiver: false,
@@ -2216,8 +2748,8 @@ impl<'a> JvmCompiler<'a> {
                 }
             }
 
-            // `data class`: toString, equals, hashCode, component1..N, copy
-            if meta.is_data {
+            // Boxed value classes share the object-level contracts of data classes.
+            if meta.is_data || meta.kind == ClassKind::ValueClass {
                 // toString()
                 if !meta.methods.contains_key("toString") {
                     let mut ts = CodeBuilder::new();
@@ -2295,11 +2827,13 @@ impl<'a> JvmCompiler<'a> {
                                 false_patches.push(eq.emit_branch(op::IFNE));
                             }
                             JvmType::Float => {
-                                eq.emit_u8(op::FCMPL);
+                                let compare = cf.cp.add_methodref("java/lang/Float", "compare", "(FF)I");
+                                eq.emit_op_u16(op::INVOKESTATIC, compare);
                                 false_patches.push(eq.emit_branch(op::IFNE));
                             }
                             JvmType::Double => {
-                                eq.emit_u8(op::DCMPL);
+                                let compare = cf.cp.add_methodref("java/lang/Double", "compare", "(DD)I");
+                                eq.emit_op_u16(op::INVOKESTATIC, compare);
                                 false_patches.push(eq.emit_branch(op::IFNE));
                             }
                             _ => {
@@ -2335,7 +2869,11 @@ impl<'a> JvmCompiler<'a> {
                         let fref = cf.cp.add_fieldref(&meta.internal_name, &f.name, &f.info.desc);
                         hc.emit_op_u16(op::GETFIELD, fref);
                         match f.info.jvm {
-                            JvmType::Int | JvmType::Boolean | JvmType::Byte | JvmType::Short | JvmType::Char => {}
+                            JvmType::Int | JvmType::Byte | JvmType::Short | JvmType::Char => {}
+                            JvmType::Boolean => {
+                                let m = cf.cp.add_methodref("java/lang/Boolean", "hashCode", "(Z)I");
+                                hc.emit_op_u16(op::INVOKESTATIC, m);
+                            }
                             JvmType::Long => {
                                 let m = cf.cp.add_methodref("java/lang/Long", "hashCode", "(J)I");
                                 hc.emit_op_u16(op::INVOKESTATIC, m);
@@ -2359,6 +2897,8 @@ impl<'a> JvmCompiler<'a> {
                     cf.add_method(ACC_PUBLIC, "hashCode", "()I", Some(hc.finish(16, 2)));
                 }
 
+            }
+            if meta.is_data {
                 // component1()..componentN()
                 for (idx, f) in meta.ctor_params.iter().enumerate() {
                     let mut cb = CodeBuilder::new();
@@ -2430,12 +2970,13 @@ impl<'a> JvmCompiler<'a> {
             }
         }
 
+        self.emit_continuation_context_bridge(&mut cf, &meta);
         // Copy default method implementations from ALL transitive super-interfaces into concrete classes!
         if !meta.is_interface {
             let all_ifaces = self.collect_all_super_interfaces(&meta.interfaces, Some(&meta.super_internal));
             for iface_int in &all_ifaces {
                 if let Some(imeta) = self.resolve_class_meta(iface_int).cloned() {
-                    if let Declaration::Class(ic) = *self.file.decl(imeta.decl_id) {
+                    if let Some(Declaration::Class(ic)) = imeta.decl_id.map(|id| *self.file.decl(id)) {
                         let imembers = self.file.decl_ids(ic.members).to_vec();
                         let mut im_idx: FastMap<String, usize> = FastMap::default();
                         for &imid in &imembers {
@@ -2493,6 +3034,8 @@ impl<'a> JvmCompiler<'a> {
                                         params: Vec::new(),
                                         param_names: Vec::new(),
                                         param_defaults: Vec::new(),
+                                        linked_defaults: None,
+                                        reflected_parameters: Vec::new(),
                                         vararg_idx: None,
                                         ret: pinfo,
                                         has_receiver: false,
@@ -2551,6 +3094,23 @@ impl<'a> JvmCompiler<'a> {
                     }
                 }
             }
+            if all_ifaces.iter().any(|name| name == "java/lang/Comparable") {
+                ancestor_sigs.push(MethodSig {
+                    name: "compareTo".into(),
+                    desc: "(Ljava/lang/Object;)I".into(),
+                    params: vec![TypeInfo::reference("java/lang/Object")],
+                    param_names: Vec::new(),
+                    param_defaults: Vec::new(),
+                    linked_defaults: None,
+                    reflected_parameters: Vec::new(),
+                    vararg_idx: None,
+                    ret: TypeInfo::primitive(JvmType::Int, "I"),
+                    has_receiver: false,
+                    is_static: false,
+                    is_abstract: true,
+                    owner_internal: Some("java/lang/Comparable".into()),
+                });
+            }
             for asig in ancestor_sigs {
                 if emitted_methods.contains_key(&(asig.name.clone(), asig.desc.clone())) {
                     continue;
@@ -2588,6 +3148,7 @@ impl<'a> JvmCompiler<'a> {
                             local_fns: FastMap::default(),
                             this_internal: Some(meta.internal_name.clone()),
                             ret_info: &asig.ret,
+                            tail_call: None,
                         };
                         bmg.cb.emit_load(JvmType::Ref, 0);
                         let mut pslot = 1u16;
@@ -2614,6 +3175,15 @@ impl<'a> JvmCompiler<'a> {
             }
         }
 
+        if self.emit_linkage && !meta.is_interface && !meta.is_abstract
+            && !matches!(meta.kind, ClassKind::EnumClass | ClassKind::Object | ClassKind::AnnotationClass)
+            && meta.ctor_vararg_idx.is_none() && meta.ctor_defaults.iter().any(Option::is_some)
+        {
+            let signature = meta.constructor_signature();
+            let code = self.compile_default_stub(&mut cf, &signature)?;
+            cf.add_method(ACC_PUBLIC | ACC_STATIC | ACC_SYNTHETIC, &signature.default_name(),
+                &signature.default_desc(), Some(code));
+        }
         self.entries.push(JarEntry {
             name: format!("{}.class", meta.internal_name),
             data: cf.to_bytes(),
@@ -2629,249 +3199,76 @@ impl<'a> JvmCompiler<'a> {
         Ok(())
     }
 
-    fn emit_k3_int_range_class(&mut self) {
-        let cls_name = format!("{}K3IntRange", self.pkg_prefix);
-        if self.emitted_classes.contains_key(&cls_name) {
-            return;
-        }
-        self.emitted_classes.insert(cls_name.clone(), ());
-        let mut cf = ClassFileBuilder::new(&cls_name, "java/lang/Object", ACC_PUBLIC | ACC_SUPER);
-        cf.add_field(ACC_PUBLIC, "first", "I");
-        cf.add_field(ACC_PUBLIC, "last", "I");
-        cf.add_field(ACC_PUBLIC, "step", "I");
-
-        // `<init>(III)V`
-        let mut cb = CodeBuilder::new();
-        cb.emit_load(JvmType::Ref, 0);
-        let obj_init = cf.cp.add_methodref("java/lang/Object", "<init>", "()V");
-        cb.emit_op_u16(op::INVOKESPECIAL, obj_init);
-        let f_first = cf.cp.add_fieldref(&cls_name, "first", "I");
-        let f_last = cf.cp.add_fieldref(&cls_name, "last", "I");
-        let f_step = cf.cp.add_fieldref(&cls_name, "step", "I");
-        cb.emit_load(JvmType::Ref, 0);
-        cb.emit_load(JvmType::Int, 1);
-        cb.emit_op_u16(op::PUTFIELD, f_first);
-        cb.emit_load(JvmType::Ref, 0);
-        cb.emit_load(JvmType::Int, 2);
-        cb.emit_op_u16(op::PUTFIELD, f_last);
-        cb.emit_load(JvmType::Ref, 0);
-        cb.emit_load(JvmType::Int, 3);
-        cb.emit_op_u16(op::PUTFIELD, f_step);
-        cb.emit_u8(op::RETURN);
-        cf.add_method(ACC_PUBLIC, "<init>", "(III)V", Some(cb.finish(8, 4)));
-
-        // `contains(I)Z`
-        let mut ccb = CodeBuilder::new();
-        // if step > 0: x >= first && x <= last && (x - first) % step == 0
-        // else:        x <= first && x >= last && (first - x) % (-step) == 0
-        ccb.emit_load(JvmType::Ref, 0);
-        ccb.emit_op_u16(op::GETFIELD, f_step);
-        let neg_br = ccb.emit_branch(op::IFLT);
-        // step > 0
-        ccb.emit_load(JvmType::Int, 1);
-        ccb.emit_load(JvmType::Ref, 0);
-        ccb.emit_op_u16(op::GETFIELD, f_first);
-        let f1 = ccb.emit_branch(op::IF_ICMPLT);
-        ccb.emit_load(JvmType::Int, 1);
-        ccb.emit_load(JvmType::Ref, 0);
-        ccb.emit_op_u16(op::GETFIELD, f_last);
-        let f2 = ccb.emit_branch(op::IF_ICMPGT);
-        ccb.emit_load(JvmType::Int, 1);
-        ccb.emit_load(JvmType::Ref, 0);
-        ccb.emit_op_u16(op::GETFIELD, f_first);
-        ccb.emit_u8(op::ISUB);
-        ccb.emit_load(JvmType::Ref, 0);
-        ccb.emit_op_u16(op::GETFIELD, f_step);
-        ccb.emit_u8(op::IREM);
-        let f3 = ccb.emit_branch(op::IFNE);
-        ccb.emit_u8(op::ICONST_1);
-        ccb.emit_u8(op::IRETURN);
-        // step < 0
-        ccb.patch_branch(neg_br);
-        ccb.emit_load(JvmType::Int, 1);
-        ccb.emit_load(JvmType::Ref, 0);
-        ccb.emit_op_u16(op::GETFIELD, f_first);
-        let f4 = ccb.emit_branch(op::IF_ICMPGT);
-        ccb.emit_load(JvmType::Int, 1);
-        ccb.emit_load(JvmType::Ref, 0);
-        ccb.emit_op_u16(op::GETFIELD, f_last);
-        let f5 = ccb.emit_branch(op::IF_ICMPLT);
-        ccb.emit_load(JvmType::Ref, 0);
-        ccb.emit_op_u16(op::GETFIELD, f_first);
-        ccb.emit_load(JvmType::Int, 1);
-        ccb.emit_u8(op::ISUB);
-        ccb.emit_load(JvmType::Ref, 0);
-        ccb.emit_op_u16(op::GETFIELD, f_step);
-        ccb.emit_u8(op::INEG);
-        ccb.emit_u8(op::IREM);
-        let f6 = ccb.emit_branch(op::IFNE);
-        ccb.emit_u8(op::ICONST_1);
-        ccb.emit_u8(op::IRETURN);
-        for fp in [f1, f2, f3, f4, f5, f6] {
-            ccb.patch_branch(fp);
-        }
-        ccb.emit_u8(op::ICONST_0);
-        ccb.emit_u8(op::IRETURN);
-        cf.add_method(ACC_PUBLIC, "contains", "(I)Z", Some(ccb.finish(8, 3)));
-
-        // `isEmpty()Z`
-        let mut ecb = CodeBuilder::new();
-        ecb.emit_load(JvmType::Ref, 0);
-        ecb.emit_op_u16(op::GETFIELD, f_step);
-        let neg_e = ecb.emit_branch(op::IFLT);
-        ecb.emit_load(JvmType::Ref, 0);
-        ecb.emit_op_u16(op::GETFIELD, f_first);
-        ecb.emit_load(JvmType::Ref, 0);
-        ecb.emit_op_u16(op::GETFIELD, f_last);
-        let gt_e = ecb.emit_branch(op::IF_ICMPGT);
-        ecb.emit_u8(op::ICONST_0);
-        ecb.emit_u8(op::IRETURN);
-        ecb.patch_branch(neg_e);
-        ecb.emit_load(JvmType::Ref, 0);
-        ecb.emit_op_u16(op::GETFIELD, f_first);
-        ecb.emit_load(JvmType::Ref, 0);
-        ecb.emit_op_u16(op::GETFIELD, f_last);
-        let lt_e = ecb.emit_branch(op::IF_ICMPLT);
-        ecb.emit_u8(op::ICONST_0);
-        ecb.emit_u8(op::IRETURN);
-        ecb.patch_branch(gt_e);
-        ecb.patch_branch(lt_e);
-        ecb.emit_u8(op::ICONST_1);
-        ecb.emit_u8(op::IRETURN);
-        cf.add_method(ACC_PUBLIC, "isEmpty", "()Z", Some(ecb.finish(8, 2)));
-
-        // `reversed()LK3IntRange;`
-        let mut rcb = CodeBuilder::new();
-        let c_idx = cf.cp.add_class(&cls_name);
-        let init_m = cf.cp.add_methodref(&cls_name, "<init>", "(III)V");
-        rcb.emit_op_u16(op::NEW, c_idx);
-        rcb.emit_u8(op::DUP);
-        rcb.emit_load(JvmType::Ref, 0);
-        rcb.emit_op_u16(op::GETFIELD, f_last);
-        rcb.emit_load(JvmType::Ref, 0);
-        rcb.emit_op_u16(op::GETFIELD, f_first);
-        rcb.emit_load(JvmType::Ref, 0);
-        rcb.emit_op_u16(op::GETFIELD, f_step);
-        rcb.emit_u8(op::INEG);
-        rcb.emit_op_u16(op::INVOKESPECIAL, init_m);
-        rcb.emit_u8(op::ARETURN);
-        cf.add_method(
-            ACC_PUBLIC,
-            "reversed",
-            &format!("()L{cls_name};"),
-            Some(rcb.finish(8, 2)),
-        );
-
-        // `step(I)LK3IntRange;`
-        let mut scb = CodeBuilder::new();
-        scb.emit_op_u16(op::NEW, c_idx);
-        scb.emit_u8(op::DUP);
-        scb.emit_load(JvmType::Ref, 0);
-        scb.emit_op_u16(op::GETFIELD, f_first);
-        scb.emit_load(JvmType::Ref, 0);
-        scb.emit_op_u16(op::GETFIELD, f_last);
-        // keep sign of current step
-        scb.emit_load(JvmType::Ref, 0);
-        scb.emit_op_u16(op::GETFIELD, f_step);
-        let neg_s = scb.emit_branch(op::IFLT);
-        scb.emit_load(JvmType::Int, 1);
-        let done_s = scb.emit_branch(op::GOTO);
-        scb.patch_branch(neg_s);
-        scb.emit_load(JvmType::Int, 1);
-        scb.emit_u8(op::INEG);
-        scb.patch_branch(done_s);
-        scb.emit_op_u16(op::INVOKESPECIAL, init_m);
-        scb.emit_u8(op::ARETURN);
-        cf.add_method(
-            ACC_PUBLIC,
-            "step",
-            &format!("(I)L{cls_name};"),
-            Some(scb.finish(8, 3)),
-        );
-
-        // `toList()Ljava/util/List;` (also makes `iterator()` trivial!)
-        let mut lcb = CodeBuilder::new();
-        let al_idx = cf.cp.add_class("java/util/ArrayList");
-        let al_init = cf.cp.add_methodref("java/util/ArrayList", "<init>", "()V");
-        let al_add = cf.cp.add_methodref("java/util/ArrayList", "add", "(Ljava/lang/Object;)Z");
-        let int_vof = cf.cp.add_methodref("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;");
-        lcb.emit_op_u16(op::NEW, al_idx);
-        lcb.emit_u8(op::DUP);
-        lcb.emit_op_u16(op::INVOKESPECIAL, al_init);
-        lcb.emit_store(JvmType::Ref, 1); // list
-        lcb.emit_load(JvmType::Ref, 0);
-        lcb.emit_op_u16(op::GETFIELD, f_first);
-        lcb.emit_store(JvmType::Int, 2); // cur
-        lcb.emit_load(JvmType::Ref, 0);
-        lcb.emit_op_u16(op::GETFIELD, f_last);
-        lcb.emit_store(JvmType::Int, 3); // last
-        lcb.emit_load(JvmType::Ref, 0);
-        lcb.emit_op_u16(op::GETFIELD, f_step);
-        lcb.emit_store(JvmType::Int, 4); // step
-        let top = lcb.pc();
-        lcb.emit_load(JvmType::Int, 4);
-        let neg_l = lcb.emit_branch(op::IFLT);
-        lcb.emit_load(JvmType::Int, 2);
-        lcb.emit_load(JvmType::Int, 3);
-        let exit1 = lcb.emit_branch(op::IF_ICMPGT);
-        let body_go = lcb.emit_branch(op::GOTO);
-        lcb.patch_branch(neg_l);
-        lcb.emit_load(JvmType::Int, 2);
-        lcb.emit_load(JvmType::Int, 3);
-        let exit2 = lcb.emit_branch(op::IF_ICMPLT);
-        lcb.patch_branch(body_go);
-        lcb.emit_load(JvmType::Ref, 1);
-        lcb.emit_load(JvmType::Int, 2);
-        lcb.emit_op_u16(op::INVOKESTATIC, int_vof);
-        lcb.emit_op_u16(op::INVOKEVIRTUAL, al_add);
-        lcb.emit_u8(op::POP);
-        lcb.emit_load(JvmType::Int, 2);
-        lcb.emit_load(JvmType::Int, 4);
-        lcb.emit_u8(op::IADD);
-        lcb.emit_store(JvmType::Int, 2);
-        lcb.emit_branch_to(op::GOTO, top);
-        lcb.patch_branch(exit1);
-        lcb.patch_branch(exit2);
-        lcb.emit_load(JvmType::Ref, 1);
-        lcb.emit_u8(op::ARETURN);
-        cf.add_method(ACC_PUBLIC, "toList", "()Ljava/util/List;", Some(lcb.finish(12, 6)));
-
-        // `iterator()Ljava/util/Iterator;` + implements `java/lang/Iterable`
-        cf.add_interface("java/lang/Iterable");
-        let mut itcb = CodeBuilder::new();
-        itcb.emit_load(JvmType::Ref, 0);
-        let tl = cf.cp.add_methodref(&cls_name, "toList", "()Ljava/util/List;");
-        itcb.emit_op_u16(op::INVOKEVIRTUAL, tl);
-        let it_m = cf
-            .cp
-            .add_interface_methodref("java/util/List", "iterator", "()Ljava/util/Iterator;");
-        itcb.emit_invoke_interface(it_m, 1);
-        itcb.emit_u8(op::ARETURN);
-        cf.add_method(
-            ACC_PUBLIC,
-            "iterator",
-            "()Ljava/util/Iterator;",
-            Some(itcb.finish(8, 2)),
-        );
-
-        self.entries.push(JarEntry {
-            name: format!("{cls_name}.class"),
-            data: cf.to_bytes(),
-        });
+    fn progression_type(&self, element: JvmType) -> TypeInfo {
+        let name = match element {
+            JvmType::Char => "K3CharRange",
+            JvmType::Long => "K3LongRange",
+            _ => "K3IntRange",
+        };
+        TypeInfo::reference(&format!("{}{name}", self.pkg_prefix))
     }
 
-    fn compile_main_class(&mut self) -> Result<Vec<u8>, CodegenError> {
+    fn progression_element(range: &TypeInfo) -> Option<JvmType> {
+        let name = range.internal_class.as_deref()?.rsplit('/').next()?;
+        match name {
+            "K3IntRange" => Some(JvmType::Int),
+            "K3LongRange" => Some(JvmType::Long),
+            "K3CharRange" => Some(JvmType::Char),
+            _ => None,
+        }
+    }
+
+    fn progression_kind(left: JvmType, right: JvmType) -> JvmType {
+        if [left, right].contains(&JvmType::Long) {
+            JvmType::Long
+        } else if [left, right].contains(&JvmType::Char) {
+            JvmType::Char
+        } else {
+            JvmType::Int
+        }
+    }
+
+    fn require_progression(&mut self, element: JvmType) {
+        match element {
+            JvmType::Long => self.needs_long_range_cls = true,
+            JvmType::Char => self.needs_char_range_cls = true,
+            _ => self.needs_int_range_cls = true,
+        }
+    }
+
+    fn range_value_type(&self, first: &TypeInfo, last: &TypeInfo) -> TypeInfo {
+        let kinds = [first.jvm, last.jvm];
+        let name = if kinds.iter().all(|jvm| matches!(jvm, JvmType::Double | JvmType::Float)) {
+            "K3FloatingRange"
+        } else if [first, last].iter().any(|hint| {
+            hint.internal_class.as_deref().is_some_and(|class| {
+                matches!(class, "java/lang/Comparable" | "java/lang/String")
+                    || self.resolve_class_meta(class).is_some_and(|meta| {
+                        meta.interfaces.iter().any(|name| name == "java/lang/Comparable")
+                    })
+            })
+        }) {
+            "K3ComparableRange"
+        } else {
+            return self.progression_type(Self::progression_kind(first.jvm, last.jvm));
+        };
+        TypeInfo::reference(&format!("{}{name}", self.pkg_prefix))
+    }
+
+    fn compile_main_class(&mut self, emit_linkage: bool) -> Result<Vec<u8>, CodegenError> {
         let main_int = self.main_internal.clone();
         let mut cf = ClassFileBuilder::new(&main_int, "java/lang/Object", ACC_PUBLIC | ACC_SUPER);
 
         // Static fields for top-level properties
-        let prop_sigs: Vec<FieldSig> = self.top_props.values().cloned().collect();
-        for p in &prop_sigs {
+        let prop_sigs: Vec<FieldSig> = self.top_props.values()
+            .filter(|field| field.owner_internal.as_ref() == Some(&main_int))
+            .cloned().collect();
+        for p in prop_sigs.iter().filter(|property| property.extension_receiver.is_none()) {
             cf.add_field(ACC_PUBLIC | ACC_STATIC, &p.name, &p.info.desc);
         }
 
         // Compile top-level `<clinit>` if any property has an initializer
-        let decl_ids = self.file.decl_ids(self.file.declarations).to_vec();
+        let decl_ids = self.emitted_declarations();
         let mut clinit_ops = CodeBuilder::new();
         let mut has_clinit = false;
         let mut clinit_locals = vec![FastMap::default()];
@@ -2898,6 +3295,7 @@ impl<'a> JvmCompiler<'a> {
                             local_fns: FastMap::default(),
                             this_internal: None,
                             ret_info: &void_ret,
+                            tail_call: None,
                         };
                         let got = mg.emit_expr(init_e)?;
                         mg.coerce_to(&got, &fdesc);
@@ -2922,23 +3320,29 @@ impl<'a> JvmCompiler<'a> {
         for &did in &decl_ids {
             if let Declaration::Property(p) = *self.file.decl(did) {
                 let pname = self.file.str(p.name.name).to_string();
-                let Some(fs) = self.top_props.get(&pname).cloned() else {
+                let Some(fs) = self.declared_props.get(&did).cloned() else {
                     continue;
                 };
+                self.push_type_params(p.type_params);
+                let getter_params: Vec<_> = fs.extension_receiver.iter().cloned().collect();
+                let has_receiver = fs.extension_receiver.is_some();
+                let backing = (!has_receiver).then_some(pname.as_str());
                 if let Some(gb) = p.getter {
                     let gname = format!("get${pname}");
-                    let gdesc = Self::build_desc(&[], &fs.info);
+                    let gdesc = Self::build_desc(&getter_params, &fs.info);
                     if !emitted_prop_methods.contains_key(&(gname.clone(), gdesc.clone())) {
                         emitted_prop_methods.insert((gname.clone(), gdesc.clone()), ());
                         let gsig = MethodSig {
                             name: gname,
                             desc: gdesc,
-                            params: Vec::new(),
+                            params: getter_params.clone(),
                             param_names: Vec::new(),
                             param_defaults: Vec::new(),
+                            linked_defaults: None,
+                            reflected_parameters: Vec::new(),
                             vararg_idx: None,
                             ret: fs.info.clone(),
-                            has_receiver: false,
+                            has_receiver,
                             is_static: true,
                             is_abstract: false,
                             owner_internal: Some(main_int.clone()),
@@ -2948,7 +3352,7 @@ impl<'a> JvmCompiler<'a> {
                             is_suspend: false,
                             is_inline: false,
                             type_params: TypeParamSlice::EMPTY,
-                            receiver_type: None,
+                            receiver_type: if has_receiver { p.receiver_type } else { None },
                             name: p.name,
                             params: ParamSlice::EMPTY,
                             return_type: p.type_ref,
@@ -2956,7 +3360,7 @@ impl<'a> JvmCompiler<'a> {
                             span: p.span,
                         };
                         let code_attr =
-                            self.compile_function_body(&mut cf, &synth_fn, None, &gsig, Some(&pname))?;
+                            self.compile_function_body(&mut cf, &synth_fn, None, &gsig, backing)?;
                         cf.add_method(
                             ACC_PUBLIC | ACC_STATIC,
                             &gsig.name,
@@ -2967,21 +3371,25 @@ impl<'a> JvmCompiler<'a> {
                 }
                 if let Some(sb) = p.setter {
                     let sname = format!("set${pname}");
-                    let sdesc = Self::build_desc(&[fs.info.clone()], &TypeInfo::void());
+                    let mut setter_params = getter_params.clone();
+                    setter_params.push(fs.info.clone());
+                    let sdesc = Self::build_desc(&setter_params, &TypeInfo::void());
                     if !emitted_prop_methods.contains_key(&(sname.clone(), sdesc.clone())) {
                         emitted_prop_methods.insert((sname.clone(), sdesc.clone()), ());
                         let ssig = MethodSig {
                             name: sname,
                             desc: sdesc,
-                            params: vec![fs.info.clone()],
+                            params: setter_params,
                             param_names: vec![p
                                 .setter_param
                                 .map(|id| self.file.str(id.name).to_string())
                                 .unwrap_or_else(|| "value".to_string())],
                             param_defaults: vec![None],
+                            linked_defaults: None,
+                            reflected_parameters: Vec::new(),
                             vararg_idx: None,
                             ret: TypeInfo::void(),
-                            has_receiver: false,
+                            has_receiver,
                             is_static: true,
                             is_abstract: false,
                             owner_internal: Some(main_int.clone()),
@@ -2991,7 +3399,7 @@ impl<'a> JvmCompiler<'a> {
                             is_suspend: false,
                             is_inline: false,
                             type_params: TypeParamSlice::EMPTY,
-                            receiver_type: None,
+                            receiver_type: if has_receiver { p.receiver_type } else { None },
                             name: p.name,
                             params: ParamSlice::EMPTY,
                             return_type: None,
@@ -2999,7 +3407,7 @@ impl<'a> JvmCompiler<'a> {
                             span: p.span,
                         };
                         let code_attr =
-                            self.compile_function_body(&mut cf, &synth_fn, None, &ssig, Some(&pname))?;
+                            self.compile_function_body(&mut cf, &synth_fn, None, &ssig, backing)?;
                         cf.add_method(
                             ACC_PUBLIC | ACC_STATIC,
                             &ssig.name,
@@ -3008,6 +3416,7 @@ impl<'a> JvmCompiler<'a> {
                         );
                     }
                 }
+                self.pop_type_params();
             }
         }
 
@@ -3020,7 +3429,9 @@ impl<'a> JvmCompiler<'a> {
                 let idx = fn_idx_map.entry(fname.clone()).or_insert(0);
                 let cur_idx = *idx;
                 *idx += 1;
-                let Some(mut sig) = self.top_fns.get(&fname).and_then(|v| v.get(cur_idx)).cloned()
+                let Some(mut sig) = self.top_fns.get(&fname).and_then(|overloads| {
+                    overloads.iter().filter(|sig| sig.owner_internal.as_ref() == Some(&main_int)).nth(cur_idx)
+                }).cloned()
                 else {
                     continue;
                 };
@@ -3040,6 +3451,27 @@ impl<'a> JvmCompiler<'a> {
                     &sig.desc,
                     Some(code_attr),
                 );
+                if let Some(reified) = sig.reified_signature() {
+                    if emitted_top.insert((reified.name.clone(), reified.desc.clone()), ()).is_none() {
+                        self.push_type_params(f.type_params);
+                        let code = self.compile_function_body(&mut cf, &f, None, &reified, None)?;
+                        self.pop_type_params();
+                        cf.add_method(ACC_PUBLIC | ACC_STATIC | ACC_SYNTHETIC,
+                            &reified.name, &reified.desc, Some(code));
+                        if emit_linkage && sig.vararg_idx.is_none() && sig.param_defaults.iter().any(Option::is_some) {
+                            let default = self.compile_default_stub(&mut cf, &reified)?;
+                            cf.add_method(ACC_PUBLIC | ACC_STATIC | ACC_SYNTHETIC,
+                                &reified.default_name(), &reified.default_desc(), Some(default));
+                        }
+                    }
+                }
+                if emit_linkage && fname != "main" && sig.vararg_idx.is_none()
+                    && sig.param_defaults.iter().any(Option::is_some)
+                {
+                    let code = self.compile_default_stub(&mut cf, &sig)?;
+                    cf.add_method(ACC_PUBLIC | ACC_STATIC | ACC_SYNTHETIC,
+                        &sig.default_name(), &sig.default_desc(), Some(code));
+                }
             }
         }
 
@@ -3052,6 +3484,85 @@ impl<'a> JvmCompiler<'a> {
         }
 
         Ok(cf.to_bytes())
+    }
+
+    fn compile_default_stub(
+        &mut self,
+        cf: &mut ClassFileBuilder,
+        sig: &MethodSig,
+    ) -> Result<CodeAttr, CodegenError> {
+        let receiver_offset = usize::from(sig.has_receiver);
+        let mut cb = CodeBuilder::new();
+        let mut bindings = FastMap::default();
+        let mut parameter_slots = Vec::new();
+        let mut next_slot = 0;
+        for (index, info) in sig.params.iter().enumerate() {
+            let name = if index < receiver_offset {
+                "this"
+            } else {
+                &sig.param_names[index - receiver_offset]
+            };
+            bindings.insert(
+                name.to_owned(),
+                LocalVar {
+                    slot: next_slot,
+                    info: info.clone(), cell: false
+                },
+            );
+            parameter_slots.push(next_slot);
+            next_slot += info.jvm.slots();
+        }
+        let mask_base = next_slot;
+        next_slot += sig.param_names.len().div_ceil(32) as u16;
+        let mut max_locals = next_slot;
+        let mut locals = vec![bindings];
+        let mut loop_stack = Vec::new();
+        let mut finally_stack = Vec::new();
+        let mut mg = MethodGen {
+            compiler: self,
+            cf,
+            cb: &mut cb,
+            locals: &mut locals,
+            next_slot: &mut next_slot,
+            max_locals: &mut max_locals,
+            loop_stack: &mut loop_stack,
+            finally_stack: &mut finally_stack,
+            local_fns: FastMap::default(),
+            this_internal: None,
+            ret_info: &sig.ret,
+            tail_call: None,
+        };
+        for (index, &default) in sig.param_defaults.iter().enumerate() {
+            let Some(default) = default else { continue };
+            let parameter = index + receiver_offset;
+            let want = &sig.params[parameter];
+            mg.cb
+                .emit_load(JvmType::Int, mask_base + (index / 32) as u16);
+            mg.cb
+                .emit_push_int(&mut mg.cf.cp, (1i32 << (index % 32)) as i64);
+            mg.cb.emit_u8(op::IAND);
+            let supplied = mg.cb.emit_branch(op::IFEQ);
+            let got = mg.emit_arg_with_expected(default, want)?;
+            if !got.is_never {
+                mg.coerce_to(&got, want);
+                mg.cb.emit_store(want.jvm, parameter_slots[parameter]);
+            }
+            mg.cb.patch_branch(supplied);
+        }
+        let owner = sig.owner_internal.as_deref().unwrap_or(&mg.compiler.main_internal);
+        let constructor = sig.name == "<init>";
+        if constructor {
+            let class = mg.cf.cp.add_class(owner);
+            mg.cb.emit_op_u16(op::NEW, class);
+            mg.cb.emit_u8(op::DUP);
+        }
+        for (info, slot) in sig.params.iter().zip(parameter_slots) {
+            mg.cb.emit_load(info.jvm, slot);
+        }
+        let method = mg.cf.cp.add_methodref(owner, &sig.name, &sig.desc);
+        mg.cb.emit_op_u16(if constructor { op::INVOKESPECIAL } else { op::INVOKESTATIC }, method);
+        mg.cb.emit_return(sig.ret.jvm);
+        Ok(cb.finish(64, max_locals.max(4)))
     }
 
     fn compile_function_body(
@@ -3070,7 +3581,7 @@ impl<'a> JvmCompiler<'a> {
                 "this".to_string(),
                 LocalVar {
                     slot: 0,
-                    info: TypeInfo::reference(ti),
+                    info: TypeInfo::reference(ti), cell: false
                 },
             );
             next_slot = 1;
@@ -3087,7 +3598,7 @@ impl<'a> JvmCompiler<'a> {
                 "this".to_string(),
                 LocalVar {
                     slot: 0,
-                    info: recv_info,
+                    info: recv_info, cell: false
                 },
             );
             next_slot = slots;
@@ -3098,7 +3609,7 @@ impl<'a> JvmCompiler<'a> {
                     "$args".to_string(),
                     LocalVar {
                         slot: 0,
-                        info: TypeInfo::array_of(JvmType::Ref),
+                        info: TypeInfo::array_of(JvmType::Ref), cell: false
                     },
                 );
                 next_slot = 1;
@@ -3117,7 +3628,7 @@ impl<'a> JvmCompiler<'a> {
                 next_slot += pinfo.jvm.slots().max(1);
                 locals[0].insert(
                     self.file.str(p.name.name).to_string(),
-                    LocalVar { slot, info: pinfo },
+                    LocalVar { slot, info: pinfo, cell: false },
                 );
             }
         } else {
@@ -3130,7 +3641,32 @@ impl<'a> JvmCompiler<'a> {
                     .unwrap_or_else(|| TypeInfo::reference("java/lang/Object"));
                 let slot = next_slot;
                 next_slot += pinfo.jvm.slots().max(1);
-                locals[0].insert(pname.clone(), LocalVar { slot, info: pinfo });
+                locals[0].insert(pname.clone(), LocalVar { slot, info: pinfo, cell: false });
+            }
+        }
+
+        if !fparams.is_empty() {
+            for (index, name) in sig.param_names.iter().enumerate().skip(fparams.len()) {
+                if let Some(info) = sig.params.get(index + param_offset) {
+                    locals[0].insert(name.clone(), LocalVar { slot: next_slot, info: info.clone(), cell: false });
+                    next_slot += info.jvm.slots();
+                }
+            }
+        }
+
+        if let Some(captures) = this_internal.and_then(|owner| self.anonymous_captures.get(owner)) {
+            let owner = this_internal.unwrap();
+            for (index, (name, captured)) in captures.iter().enumerate() {
+                if locals[0].contains_key(name) {
+                    continue;
+                }
+                let slot = next_slot;
+                next_slot += captured.storage_jvm().slots();
+                cb.emit_load(JvmType::Ref, 0);
+                let field = cf.cp.add_fieldref(owner, &format!("cap${index}"), captured.storage_desc());
+                cb.emit_op_u16(op::GETFIELD, field);
+                cb.emit_store(captured.storage_jvm(), slot);
+                locals[0].insert(name.clone(), LocalVar { slot, info: captured.info.clone(), cell: captured.cell });
             }
         }
 
@@ -3158,9 +3694,23 @@ impl<'a> JvmCompiler<'a> {
                 cb.emit_op_u16(op::GETSTATIC, fr);
             }
             cb.emit_store(bf_info.jvm, slot);
-            locals[0].insert("field".to_string(), LocalVar { slot, info: bf_info });
+            locals[0].insert("field".to_string(), LocalVar { slot, info: bf_info, cell: false });
         }
 
+        let tail_call = if fname != "main"
+            && is_tailrec_function(self.file, f)
+            && (this_internal.is_none() || f.receiver_type.is_none())
+        {
+            Some(TailCallTarget {
+                signature: sig,
+                entry: cb.pc(),
+                first_parameter_slot: u16::from(this_internal.is_some())
+                    + sig.params[..param_offset].iter().map(|param| param.jvm.slots()).sum::<u16>(),
+                parameter_count: fparams.len(),
+            })
+        } else {
+            None
+        };
         let mut max_locals = next_slot.max(4);
         let mut loop_stack = Vec::new();
         let mut finally_stack = Vec::new();
@@ -3176,15 +3726,16 @@ impl<'a> JvmCompiler<'a> {
             local_fns: FastMap::default(),
             this_internal: this_internal.map(str::to_string),
             ret_info: &sig.ret,
+            tail_call,
         };
 
         match f.body {
             Some(FunctionBody::Block(bid)) => {
                 // In Kotlin, block-bodied functions always use explicit `return`, EXCEPT when returning Unit!
-                let _ = mg.emit_block(bid, false)?;
+                let _ = mg.emit_block_in_position(bid, false, sig.ret.jvm == JvmType::Void)?;
             }
             Some(FunctionBody::Expr(eid)) => {
-                let got = mg.emit_expr(eid)?;
+                let got = mg.emit_expr_in_position(eid, true, true)?;
                 if !got.is_never {
                     if sig.ret.jvm == JvmType::Void {
                         mg.emit_pop(&got);
@@ -3255,6 +3806,29 @@ impl<'a> JvmCompiler<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TailCallTarget<'a> {
+    signature: &'a MethodSig,
+    entry: usize,
+    first_parameter_slot: u16,
+    parameter_count: usize,
+}
+
+#[derive(Clone, Copy)]
+enum TailReceiver {
+    Implicit,
+    DispatchOnStack,
+    ExtensionOnStack,
+}
+
+fn is_tailrec_function(file: &KtFile<'_>, function: &FunctionDecl) -> bool {
+    let modifiers = file.modifiers(function.modifiers);
+    modifiers.iter().any(|modifier| modifier.kind == TokenKind::Tailrec)
+        && !modifiers.iter().any(|modifier| {
+            matches!(modifier.kind, TokenKind::Open | TokenKind::Abstract | TokenKind::Override)
+        })
+}
+
 struct MethodGen<'c, 'a, 'm> {
     compiler: &'c mut JvmCompiler<'a>,
     cf: &'m mut ClassFileBuilder,
@@ -3267,6 +3841,7 @@ struct MethodGen<'c, 'a, 'm> {
     local_fns: FastMap<String, (MethodSig, Vec<(String, LocalVar)>)>,
     this_internal: Option<String>,
     ret_info: &'m TypeInfo,
+    tail_call: Option<TailCallTarget<'m>>,
 }
 
 impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
@@ -3279,11 +3854,76 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 name.to_string(),
                 LocalVar {
                     slot,
-                    info: info.clone(),
+                    info: info.clone(), cell: false
                 },
             );
         }
         slot
+    }
+
+    fn load_local(&mut self, local: &LocalVar) {
+        self.cb.emit_load(local.storage_jvm(), local.slot);
+        if local.cell {
+            self.cb.emit_u8(op::ICONST_0);
+            self.cb.emit_u8(op::AALOAD);
+            if local.info.jvm == JvmType::Ref && local.info.desc != "Ljava/lang/Object;" {
+                let name = local.info.internal_class.as_deref().unwrap_or(&local.info.desc);
+                let class = self.cf.cp.add_class(name);
+                self.cb.emit_op_u16(op::CHECKCAST, class);
+            } else {
+                self.coerce_to(&TypeInfo::reference("java/lang/Object"), &local.info);
+            }
+        }
+    }
+
+    fn store_local(&mut self, local: &LocalVar) {
+        if local.cell {
+            let _ = self.emit_box(&local.info);
+            self.cb.emit_load(JvmType::Ref, local.slot);
+            self.cb.emit_u8(op::SWAP);
+            self.cb.emit_u8(op::ICONST_0);
+            self.cb.emit_u8(op::SWAP);
+            self.cb.emit_u8(op::AASTORE);
+        } else {
+            self.cb.emit_store(local.info.jvm, local.slot);
+        }
+    }
+
+    fn needs_shared_local(&self, property: &PropertyDecl, name: &str) -> bool {
+        if !property.is_var {
+            return false;
+        }
+        let file = self.compiler.file;
+        let uses: Vec<_> = file.pools.exprs.iter().filter_map(|expr| match expr {
+            Expr::Ident(id) if id.span.start >= property.span.end && file.str(id.name) == name => Some(id.span),
+            _ => None,
+        }).collect();
+        file.pools.exprs.iter().any(|expr| match expr {
+            Expr::Lambda { span, .. } | Expr::AnonymousFun { span, .. } | Expr::ObjectLiteral { span, .. }
+                if span.start >= property.span.end =>
+            {
+                uses.iter().any(|usage| usage.start >= span.start && usage.end <= span.end)
+            }
+            _ => false,
+        })
+    }
+
+    fn store_property_local(&mut self, property: &PropertyDecl, name: &str, info: TypeInfo) {
+        if !self.needs_shared_local(property, name) {
+            let slot = self.alloc_local(name, info.clone());
+            self.cb.emit_store(info.jvm, slot);
+            return;
+        }
+        let slot = self.alloc_temp(TypeInfo::array_of(JvmType::Ref));
+        let object = self.cf.cp.add_class("java/lang/Object");
+        self.cb.emit_u8(op::ICONST_1);
+        self.cb.emit_op_u16(op::ANEWARRAY, object);
+        self.cb.emit_store(JvmType::Ref, slot);
+        let local = LocalVar { slot, info, cell: true };
+        self.store_local(&local);
+        if let Some(scope) = self.locals.last_mut() {
+            scope.insert(name.to_owned(), local);
+        }
     }
 
     fn alloc_temp(&mut self, info: TypeInfo) -> u16 {
@@ -3304,7 +3944,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
 
     fn emit_load_this(&mut self) {
         if let Some(lv) = self.find_local("this") {
-            self.cb.emit_load(lv.info.jvm, lv.slot);
+            self.load_local(&lv);
         } else {
             self.cb.emit_load(JvmType::Ref, 0);
         }
@@ -3437,8 +4077,9 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 TypeInfo::reference("java/lang/Boolean")
             }
             JvmType::Void => {
-                self.cb.emit_u8(op::ACONST_NULL);
-                TypeInfo::reference("java/lang/Object")
+                let field = self.cf.cp.add_fieldref("kotlin/Unit", "INSTANCE", "Lkotlin/Unit;");
+                self.cb.emit_op_u16(op::GETSTATIC, field);
+                TypeInfo::reference("kotlin/Unit")
             }
             JvmType::Ref => ti.clone(),
         }
@@ -3469,7 +4110,11 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             return;
         }
         if got.jvm == JvmType::Void {
-            self.emit_default_zero(want);
+            if matches!(want.internal_class.as_deref(), Some("java/lang/Object" | "kotlin/Unit")) {
+                let _ = self.emit_box(got);
+            } else {
+                self.emit_default_zero(want);
+            }
             return;
         }
         if want.jvm == JvmType::Ref && got.jvm != JvmType::Ref {
@@ -3622,6 +4267,222 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
         }
     }
 
+    fn emit_tail_call(
+        &mut self,
+        signature: &MethodSig,
+        args: &[ValueArgument],
+        trailing_lambda: Option<ExprId>,
+        receiver: TailReceiver,
+    ) -> Result<bool, CodegenError> {
+        let Some(target) = self.tail_call else {
+            return Ok(false);
+        };
+        if signature.name != target.signature.name
+            || signature.desc != target.signature.desc
+            || signature.owner_internal != target.signature.owner_internal
+        {
+            return Ok(false);
+        }
+        if matches!(receiver, TailReceiver::ExtensionOnStack)
+            && args.len() + usize::from(trailing_lambda.is_some()) < target.parameter_count
+            && signature.param_defaults.iter().any(Option::is_some)
+        {
+            // Default expressions can use the new receiver. The ordinary call
+            // path still owns evaluation until receiver-aware defaults are lowered.
+            return Ok(false);
+        }
+
+        let receiver_offset = usize::from(signature.has_receiver);
+        let params = &signature.params[..receiver_offset + target.parameter_count];
+        if matches!(receiver, TailReceiver::DispatchOnStack) {
+            self.cb.emit_u8(op::POP);
+        }
+        self.emit_ordered_args(
+            args,
+            trailing_lambda,
+            params,
+            &signature.param_names[..target.parameter_count],
+            &signature.param_defaults[..target.parameter_count],
+            signature.vararg_idx,
+            receiver_offset,
+        )?;
+        // All arguments use the previous iteration's parameters. Only overwrite
+        // the parameter slots after all argument values are on the stack.
+        let params = &params[receiver_offset..];
+        let mut slot = target.first_parameter_slot
+            + params.iter().map(|param| param.jvm.slots()).sum::<u16>();
+        for param in params.iter().rev() {
+            slot -= param.jvm.slots();
+            self.cb.emit_store(param.jvm, slot);
+        }
+        if matches!(receiver, TailReceiver::ExtensionOnStack) {
+            self.cb.emit_store(signature.params[0].jvm, 0);
+        }
+        self.cb.emit_goto_w(target.entry);
+        Ok(true)
+    }
+
+    fn is_current_dispatch_receiver(&self, receiver: ExprId) -> bool {
+        let Some(owner) = self.this_internal.as_deref() else {
+            return false;
+        };
+        match *self.compiler.file.expr(self.unwrap_parens(receiver)) {
+            Expr::This { label, .. } => label.is_none_or(|label| {
+                owner.rsplit(['/', '$']).next() == Some(self.compiler.file.str(label.name))
+            }),
+            Expr::Ident(ident) => {
+                let name = self.compiler.file.str(ident.name);
+                self.find_local(name).is_none()
+                    && self.compiler.classes.get(name).is_some_and(|class| {
+                        class.kind == ClassKind::Object && class.internal_name == owner
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    fn linked_argument_masks(
+        &self,
+        signature: &MethodSig,
+        args: &[ValueArgument],
+        trailing_lambda: Option<ExprId>,
+    ) -> Result<Vec<i32>, CodegenError> {
+        let mut masks = vec![0i32; signature.param_names.len().div_ceil(32)];
+        if let Some(defaults) = &signature.linked_defaults {
+            let mut supplied = vec![false; defaults.len()];
+            let mut positional = 0;
+            for arg in args {
+                let index = if let Some(name) = arg.name {
+                    let name = self.compiler.file.str(name.name);
+                    signature
+                        .param_names
+                        .iter()
+                        .position(|parameter| parameter == name)
+                } else {
+                    while positional < supplied.len() && supplied[positional] {
+                        positional += 1;
+                    }
+                    Some(positional)
+                };
+                if let Some(index) = index.filter(|&index| index < supplied.len()) {
+                    supplied[index] = true;
+                    if signature.vararg_idx != Some(index) {
+                        positional = index + 1;
+                    }
+                }
+            }
+            if trailing_lambda.is_some() {
+                if let Some(last) = supplied.last_mut() {
+                    *last = true;
+                }
+            }
+            for (index, (&supplied, &has_default)) in supplied.iter().zip(defaults).enumerate() {
+                if supplied || signature.vararg_idx == Some(index) {
+                    continue;
+                }
+                if !has_default || signature.vararg_idx.is_some() {
+                    return Err(CodegenError {
+                        message: format!(
+                            "Cannot bind argument '{}' for {}",
+                            signature.param_names[index], signature.name
+                        ),
+                    });
+                }
+                masks[index / 32] |= 1 << (index % 32);
+            }
+        }
+        Ok(masks)
+    }
+
+    fn emit_primary_constructor(
+        &mut self,
+        class: &ClassMeta,
+        args: &[ValueArgument],
+        trailing_lambda: Option<ExprId>,
+    ) -> Result<TypeInfo, CodegenError> {
+        let signature = class.constructor_signature();
+        let masks = self.linked_argument_masks(&signature, args, trailing_lambda)?;
+        let use_defaults = masks.iter().any(|&mask| mask != 0);
+        if !use_defaults {
+            let index = self.cf.cp.add_class(&class.internal_name);
+            self.cb.emit_op_u16(op::NEW, index);
+            self.cb.emit_u8(op::DUP);
+        }
+        self.emit_ordered_args(args, trailing_lambda, &signature.params, &signature.param_names,
+            &signature.param_defaults, signature.vararg_idx, 0)?;
+        if use_defaults {
+            for mask in masks {
+                self.cb.emit_push_int(&mut self.cf.cp, i64::from(mask));
+            }
+            let factory = self.cf.cp.add_methodref(&class.internal_name, &signature.default_name(),
+                &signature.default_desc());
+            self.cb.emit_op_u16(op::INVOKESTATIC, factory);
+        } else {
+            let init = self.cf.cp.add_methodref(&class.internal_name, "<init>", &class.ctor_desc);
+            self.cb.emit_op_u16(op::INVOKESPECIAL, init);
+        }
+        Ok(signature.ret)
+    }
+
+    fn emit_top_level_invocation(
+        &mut self,
+        signature: &MethodSig,
+        args: &[ValueArgument],
+        trailing_lambda: Option<ExprId>,
+        type_args: TypeSlice,
+    ) -> Result<(), CodegenError> {
+        let receiver_offset = usize::from(signature.has_receiver);
+        let masks = self.linked_argument_masks(signature, args, trailing_lambda)?;
+        self.emit_ordered_args(
+            args,
+            trailing_lambda,
+            &signature.params,
+            &signature.param_names,
+            &signature.param_defaults,
+            signature.vararg_idx,
+            receiver_offset,
+        )?;
+        let owner = signature
+            .owner_internal
+            .as_deref()
+            .unwrap_or(&self.compiler.main_internal).to_owned();
+        let reflected_args = self.compiler.file.type_ids(type_args);
+        let infer = reflected_args.is_empty()
+            && signature.reflected_parameters.len() == 1
+            && signature.reflected_parameters[0].is_some()
+            && signature.param_names.len() == 1
+            && args.len() == 1 && trailing_lambda.is_none();
+        let specialized = signature.reified_signature().filter(|_| {
+            reflected_args.len() == signature.reflected_parameters.len() || infer
+        });
+        if specialized.is_some() {
+            if infer {
+                let typ = self.guess_expr_type(args[0].value);
+                self.emit_inferred_reflected_type(&typ);
+            } else {
+                let arguments: Vec<_> = reflected_args.iter().zip(&signature.reflected_parameters)
+                    .filter_map(|(&arg, name)| name.as_ref().map(|_| arg)).collect();
+                for argument in arguments {
+                    self.emit_reflected_type(argument, false, 0)?;
+                }
+            }
+        }
+        let method_signature = specialized.as_ref().unwrap_or(signature);
+        let method = if masks.iter().any(|&mask| mask != 0) {
+            for &mask in &masks {
+                self.cb.emit_push_int(&mut self.cf.cp, i64::from(mask));
+            }
+            for _ in masks.len()..method_signature.param_names.len().div_ceil(32) {
+                self.cb.emit_u8(op::ICONST_0);
+            }
+            self.cf.cp.add_methodref(&owner, &method_signature.default_name(), &method_signature.default_desc())
+        } else {
+            self.cf.cp.add_methodref(&owner, &method_signature.name, &method_signature.desc)
+        };
+        self.cb.emit_op_u16(op::INVOKESTATIC, method);
+        Ok(())
+    }
+
     fn emit_ordered_args(
         &mut self,
         args: &[ValueArgument],
@@ -3667,74 +4528,79 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             return Ok(());
         }
 
-        // Map each parameter slot to an argument ExprId (handling named args + reordering + defaults!)
-        let mut bound: Vec<Option<ExprId>> = vec![None; num_params];
-        let mut pos_idx = 0usize;
-        for a in args {
-            if let Some(nm) = a.name {
-                let nstr = self.compiler.file.str(nm.name);
-                if let Some(idx) = param_names.iter().position(|pn| pn == nstr) {
-                    if idx < num_params {
-                        bound[idx] = Some(a.value);
-                    }
-                }
+        if trailing_lambda.is_none()
+            && args.len() == num_params
+            && args.iter().all(|arg| arg.name.is_none())
+        {
+            for (arg, want) in args.iter().zip(&param_types[recv_offset..]) {
+                let got = self.emit_arg_with_expected(arg.value, want)?;
+                self.coerce_to(&got, want);
+            }
+            return Ok(());
+        }
+
+        // Kotlin evaluates supplied arguments in source order, even for named
+        // arguments. Defaults then evaluate in parameter order using those values.
+        let mut slots = vec![None; num_params];
+        let mut positional = 0;
+        for arg in args {
+            let index = if let Some(name) = arg.name {
+                let name = self.compiler.file.str(name.name);
+                param_names.iter().position(|param| param == name)
             } else {
-                while pos_idx < num_params && bound[pos_idx].is_some() {
-                    pos_idx += 1;
+                while positional < num_params && slots[positional].is_some() {
+                    positional += 1;
                 }
-                if pos_idx < num_params {
-                    bound[pos_idx] = Some(a.value);
-                    pos_idx += 1;
-                }
+                let index = positional;
+                positional += 1;
+                Some(index)
+            };
+            if let Some(index) = index.filter(|&index| index < num_params) {
+                let want = &param_types[index + recv_offset];
+                slots[index] = Some(self.store_argument(arg.value, want)?);
             }
         }
-        if let Some(lam) = trailing_lambda {
-            if num_params > 0 && bound[num_params - 1].is_none() {
-                bound[num_params - 1] = Some(lam);
+        if let Some(lambda) = trailing_lambda {
+            if let Some(last) = slots.last_mut().filter(|slot| slot.is_none()) {
+                let want = &param_types[recv_offset + num_params - 1];
+                *last = Some(self.store_argument(lambda, want)?);
             }
         }
 
-        // Emit parameter values in parameter declaration order (with default expressions for omitted params!)
-        let mut eval_slots: Vec<(String, u16, TypeInfo)> = Vec::new();
-        for pi in 0..num_params {
-            let want = &param_types[pi + recv_offset];
-            let got = if let Some(arg_e) = bound[pi] {
-                self.emit_arg_with_expected(arg_e, want)?
-            } else if let Some(def_e) = param_defaults.get(pi).copied().flatten() {
-                // Default expressions may refer to earlier parameters (e.g. `fun f(a: Int, b: Int = a + 1)`)!
-                self.locals.push(FastMap::default());
-                for (pn, sl, ti) in &eval_slots {
-                    self.locals.last_mut().unwrap().insert(
-                        pn.clone(),
-                        LocalVar {
-                            slot: *sl,
-                            info: ti.clone(),
-                        },
-                    );
-                }
-                let r = self.emit_expr(def_e)?;
-                self.locals.pop();
-                r
+        self.locals.push(FastMap::default());
+        for (index, slot) in slots.iter_mut().enumerate() {
+            let want = &param_types[index + recv_offset];
+            let value_slot = if let Some(slot) = *slot {
+                slot
+            } else if let Some(default) = param_defaults.get(index).copied().flatten() {
+                self.store_argument(default, want)?
             } else {
+                let slot = self.alloc_temp(want.clone());
                 self.emit_default_zero(want);
-                want.clone()
+                self.cb.emit_store(want.jvm, slot);
+                slot
             };
-            self.coerce_to(&got, want);
-            // If any later param has a default value, snapshot this param into a temp local so defaults can reference it
-            if param_defaults.iter().skip(pi + 1).any(|d| d.is_some()) {
-                if let Some(pname) = param_names.get(pi) {
-                    let sl = self.alloc_temp(want.clone());
-                    if want.jvm.slots() == 2 {
-                        self.cb.emit_u8(op::DUP2);
-                    } else if want.jvm.slots() == 1 {
-                        self.cb.emit_u8(op::DUP);
-                    }
-                    self.cb.emit_store(want.jvm, sl);
-                    eval_slots.push((pname.clone(), sl, want.clone()));
-                }
+            *slot = Some(value_slot);
+            if let Some(name) = param_names.get(index) {
+                self.locals.last_mut().unwrap().insert(name.clone(), LocalVar {
+                    slot: value_slot,
+                    info: want.clone(), cell: false
+                });
             }
         }
+        self.locals.pop();
+        for (slot, want) in slots.iter().zip(&param_types[recv_offset..]) {
+            self.cb.emit_load(want.jvm, slot.unwrap());
+        }
         Ok(())
+    }
+
+    fn store_argument(&mut self, expr: ExprId, want: &TypeInfo) -> Result<u16, CodegenError> {
+        let got = self.emit_arg_with_expected(expr, want)?;
+        self.coerce_to(&got, want);
+        let slot = self.alloc_temp(want.clone());
+        self.cb.emit_store(want.jvm, slot);
+        Ok(slot)
     }
 
     fn emit_new_array_with_elems(
@@ -3813,6 +4679,15 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
     }
 
     fn emit_block(&mut self, bid: BlockId, as_value: bool) -> Result<TypeInfo, CodegenError> {
+        self.emit_block_in_position(bid, as_value, false)
+    }
+
+    fn emit_block_in_position(
+        &mut self,
+        bid: BlockId,
+        as_value: bool,
+        tail_position: bool,
+    ) -> Result<TypeInfo, CodegenError> {
         self.locals.push(FastMap::default());
         let stmts = self
             .compiler
@@ -3820,10 +4695,18 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             .stmts(self.compiler.file.block(bid).statements)
             .to_vec();
         let mut last_ty = TypeInfo::void();
-        let n = stmts.len();
-        for (i, stmt) in stmts.into_iter().enumerate() {
-            let is_last = i + 1 == n;
-            last_ty = self.emit_statement(stmt, as_value && is_last)?;
+        for (i, &stmt) in stmts.iter().enumerate() {
+            let next = stmts.get(i + 1);
+            let tail_before_return = self.tail_call.is_some()
+                && self.ret_info.jvm == JvmType::Void
+                && matches!(next, Some(Statement::Expr(eid)) if matches!(
+                    self.compiler.file.expr(*eid), Expr::Return { value: None, label: None, .. }
+                ));
+            last_ty = self.emit_statement(
+                stmt,
+                as_value && next.is_none(),
+                (tail_position && next.is_none()) || tail_before_return,
+            )?;
             if last_ty.is_never {
                 break;
             }
@@ -3832,7 +4715,12 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
         Ok(last_ty)
     }
 
-    fn emit_statement(&mut self, stmt: Statement, keep_value: bool) -> Result<TypeInfo, CodegenError> {
+    fn emit_statement(
+        &mut self,
+        stmt: Statement,
+        keep_value: bool,
+        tail_position: bool,
+    ) -> Result<TypeInfo, CodegenError> {
         match stmt {
             Statement::Declaration(did) => {
                 match *self.compiler.file.decl(did) {
@@ -3941,8 +4829,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                                 }
                             });
                         self.coerce_to(&val_info, &var_info);
-                        let slot = self.alloc_local(&pname, var_info.clone());
-                        self.cb.emit_store(var_info.jvm, slot);
+                        self.store_property_local(&p, &pname, var_info);
                     }
                     Declaration::Function(f) => {
                         // Local function inside block! Compile into private static helper on MainKt!
@@ -3964,7 +4851,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 Ok(TypeInfo::void())
             }
             Statement::Expr(eid) => {
-                let got = self.emit_expr_ctx(eid, keep_value)?;
+                let got = self.emit_expr_in_position(eid, keep_value, tail_position)?;
                 if got.is_never {
                     return Ok(TypeInfo::never());
                 }
@@ -4081,7 +4968,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
         let mut all_names = pnames.clone();
         let mut all_defs = pdefs.clone();
         for (cn, lv) in &captured {
-            all_params.push(lv.info.clone());
+            all_params.push(lv.storage_type());
             all_names.push(cn.clone());
             all_defs.push(None);
         }
@@ -4101,6 +4988,8 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             params: all_params.clone(),
             param_names: all_names.clone(),
             param_defaults: all_defs,
+            linked_defaults: None,
+            reflected_parameters: Vec::new(),
             vararg_idx,
             ret: ret.clone(),
             has_receiver: false,
@@ -4117,8 +5006,13 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
         let mut helper_cb = CodeBuilder::new();
         let mut helper_locals = vec![FastMap::default()];
         let mut hslot = 0u16;
-        for (pn, pt) in all_names.iter().zip(all_params.iter()) {
-            helper_locals[0].insert(pn.clone(), LocalVar { slot: hslot, info: pt.clone() });
+        for (index, (pn, pt)) in all_names.iter().zip(all_params.iter()).enumerate() {
+            let mut local = LocalVar { slot: hslot, info: pt.clone(), cell: false };
+            if let Some((_, captured)) = index.checked_sub(ptypes.len()).and_then(|index| captured.get(index)) {
+                local.info = captured.info.clone();
+                local.cell = captured.cell;
+            }
+            helper_locals[0].insert(pn.clone(), local);
             hslot += pt.jvm.slots().max(1);
         }
         let mut hmax = hslot.max(4);
@@ -4129,6 +5023,13 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
         let is_in_main = self.this_internal.is_none();
         let target_cf: &mut ClassFileBuilder = if is_in_main { self.cf } else { &mut hcf };
         {
+            let tail_call = (is_in_main && f.receiver_type.is_none()
+                && is_tailrec_function(self.compiler.file, f)).then_some(TailCallTarget {
+                signature: &sig,
+                entry: helper_cb.pc(),
+                first_parameter_slot: 0,
+                parameter_count: ptypes.len(),
+            });
             let mut hmg = MethodGen {
                 compiler: self.compiler,
                 cf: target_cf,
@@ -4141,13 +5042,14 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 local_fns: self.local_fns.clone(),
                 this_internal: None,
                 ret_info: &ret,
+                tail_call,
             };
             match f.body {
                 Some(FunctionBody::Block(bid)) => {
-                    let _ = hmg.emit_block(bid, false)?;
+                    let _ = hmg.emit_block_in_position(bid, false, ret.jvm == JvmType::Void)?;
                 }
                 Some(FunctionBody::Expr(eid)) => {
-                    let got = hmg.emit_expr(eid)?;
+                    let got = hmg.emit_expr_in_position(eid, true, true)?;
                     if !got.is_never {
                         if ret.jvm == JvmType::Void {
                             hmg.emit_pop(&got);
@@ -4204,7 +5106,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             let mut hl2 = vec![FastMap::default()];
             let mut hs2 = 0u16;
             for (pn, pt) in all_names.iter().zip(all_params.iter()) {
-                hl2[0].insert(pn.clone(), LocalVar { slot: hs2, info: pt.clone() });
+                hl2[0].insert(pn.clone(), LocalVar { slot: hs2, info: pt.clone(), cell: false });
                 hs2 += pt.jvm.slots().max(1);
             }
             let mut hm2 = hs2.max(4);
@@ -4223,6 +5125,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                     local_fns: self.local_fns.clone(),
                     this_internal: None,
                     ret_info: &ret,
+                    tail_call: None,
                 };
                 match f.body {
                     Some(FunctionBody::Block(bid)) => {
@@ -4394,21 +5297,21 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                     if tok_op == TokenKind::Assign {
                         let vi = self.emit_expr(value)?;
                         self.coerce_to(&vi, &lv.info);
-                        self.cb.emit_store(lv.info.jvm, lv.slot);
+                        self.store_local(&lv);
                     } else if lv.info.jvm == JvmType::Ref {
                         // Safe compound assignment on Reference types: String concat, MutableCollection.add, operator plus/plusAssign, or unboxed numeric!
                         if tok_op == TokenKind::PlusAssign && lv.info.desc == "Ljava/lang/String;" {
-                            self.cb.emit_load(JvmType::Ref, lv.slot);
+                            self.load_local(&lv);
                             let vi = self.emit_expr(value)?;
                             self.emit_string_concat_pair(&lv.info, &vi);
-                            self.cb.emit_store(JvmType::Ref, lv.slot);
+                            self.store_local(&lv);
                         } else if tok_op == TokenKind::PlusAssign
                             && matches!(
                                 lv.info.internal_class.as_deref(),
                                 Some("java/util/List" | "java/util/ArrayList" | "java/util/Set" | "java/util/LinkedHashSet")
                             )
                         {
-                            self.cb.emit_load(JvmType::Ref, lv.slot);
+                            self.load_local(&lv);
                             let vi = self.emit_expr(value)?;
                             let _ = self.emit_box(&vi);
                             let m = self.cf.cp.add_interface_methodref(
@@ -4436,7 +5339,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                                 _ => "plus",
                             };
                             if let Some((owner, is_if, msig)) = self.compiler.find_class_method(cls_int, op_assign_name, 1) {
-                                self.cb.emit_load(JvmType::Ref, lv.slot);
+                                self.load_local(&lv);
                                 let vi = self.emit_expr(value)?;
                                 if let Some(p0) = msig.params.first() {
                                     self.coerce_to(&vi, p0);
@@ -4451,7 +5354,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                                 }
                                 self.emit_pop(&msig.ret);
                             } else if let Some((owner, is_if, msig)) = self.compiler.find_class_method(cls_int, op_bin_name, 1) {
-                                self.cb.emit_load(JvmType::Ref, lv.slot);
+                                self.load_local(&lv);
                                 let vi = self.emit_expr(value)?;
                                 if let Some(p0) = msig.params.first() {
                                     self.coerce_to(&vi, p0);
@@ -4465,15 +5368,15 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                                     self.cb.emit_op_u16(op::INVOKEVIRTUAL, m);
                                 }
                                 self.coerce_to(&msig.ret, &lv.info);
-                                self.cb.emit_store(JvmType::Ref, lv.slot);
+                                self.store_local(&lv);
                             } else {
                                 let vg = self.guess_expr_type(value);
                                 if tok_op == TokenKind::PlusAssign && (vg.jvm == JvmType::Ref || lv.info.nullable_prim.is_none()) {
-                                    self.cb.emit_load(JvmType::Ref, lv.slot);
+                                    self.load_local(&lv);
                                     let vi = self.emit_expr(value)?;
                                     if vi.jvm == JvmType::Ref || lv.info.desc == "Ljava/lang/Object;" && vi.desc == "Ljava/lang/String;" {
                                         self.emit_string_concat_pair(&lv.info, &vi);
-                                        self.cb.emit_store(JvmType::Ref, lv.slot);
+                                        self.store_local(&lv);
                                     } else {
                                         let num_ti = Self::elem_type_info(lv.info.nullable_prim.unwrap_or(vi.jvm));
                                         let vslot = self.alloc_temp(vi.clone());
@@ -4484,19 +5387,19 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                                         self.emit_arith_op(tok_op, num_ti.jvm);
                                         let boxed = self.emit_box(&num_ti);
                                         self.coerce_to(&boxed, &lv.info);
-                                        self.cb.emit_store(JvmType::Ref, lv.slot);
+                                        self.store_local(&lv);
                                     }
                                 } else {
                                     let prim = lv.info.nullable_prim.unwrap_or(if vg.is_primitive() { vg.jvm } else { JvmType::Int });
                                     let num_ti = Self::elem_type_info(prim);
-                                    self.cb.emit_load(JvmType::Ref, lv.slot);
+                                    self.load_local(&lv);
                                     self.coerce_to(&lv.info, &num_ti);
                                     let vi = self.emit_expr(value)?;
                                     self.coerce_to(&vi, &num_ti);
                                     self.emit_arith_op(tok_op, num_ti.jvm);
                                     let boxed = self.emit_box(&num_ti);
                                     self.coerce_to(&boxed, &lv.info);
-                                    self.cb.emit_store(JvmType::Ref, lv.slot);
+                                    self.store_local(&lv);
                                 }
                             }
                         } else {
@@ -4504,11 +5407,11 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                             self.emit_pop(&vi);
                         }
                     } else {
-                        self.cb.emit_load(lv.info.jvm, lv.slot);
+                        self.load_local(&lv);
                         let vi = self.emit_expr(value)?;
                         self.coerce_to(&vi, &lv.info);
                         self.emit_arith_op(tok_op, lv.info.jvm);
-                        self.cb.emit_store(lv.info.jvm, lv.slot);
+                        self.store_local(&lv);
                     }
                     return Ok(());
                 }
@@ -4570,8 +5473,8 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         let vi = self.emit_expr(value)?;
                         self.coerce_to(&vi, &top.info);
                         let m = self.cf.cp.add_methodref(
-                            &self.compiler.main_internal,
-                            &format!("set${name}"),
+                            top.owner_internal.as_deref().unwrap_or(&self.compiler.main_internal),
+                            &format!("set${}", top.name),
                             &format!("({})V", top.info.desc),
                         );
                         self.cb.emit_op_u16(op::INVOKESTATIC, m);
@@ -4580,7 +5483,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                     let fr = self
                         .cf
                         .cp
-                        .add_fieldref(&self.compiler.main_internal, &name, &top.info.desc);
+                        .add_fieldref(top.owner_internal.as_deref().unwrap_or(&self.compiler.main_internal), &top.name, &top.info.desc);
                     if tok_op == TokenKind::PlusAssign
                         && (top.info.desc == "Ljava/lang/String;" || top.info.desc == "Ljava/lang/Object;")
                     {
@@ -4610,6 +5513,14 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         self.cb.emit_op_u16(op::PUTSTATIC, fr);
                     }
                     return Ok(());
+                }
+                if let Some(receiver) = self.find_local("this") {
+                    if let Some(property) = self.compiler.extension_property(&name, &receiver.info)
+                        .filter(|property| property.has_setter).cloned()
+                    {
+                        self.cb.emit_load(receiver.info.jvm, receiver.slot);
+                        return self.emit_extension_set(&receiver.info, &property, tok_op, value);
+                    }
                 }
                 let vi = self.emit_expr(value)?;
                 self.emit_pop(&vi);
@@ -4763,6 +5674,11 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         return Ok(());
                     }
                 }
+                if let Some(property) = self.compiler.extension_property(&mname, &recv_info)
+                    .filter(|property| property.has_setter).cloned()
+                {
+                    return self.emit_extension_set(&recv_info, &property, tok_op, value);
+                }
                 let vi = self.emit_expr(value)?;
                 self.emit_pop(&vi);
                 self.emit_pop(&recv_info);
@@ -4772,6 +5688,52 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 self.emit_pop(&vi);
             }
         }
+        Ok(())
+    }
+
+    fn emit_extension_set(
+        &mut self, receiver: &TypeInfo, property: &FieldSig, assignment: TokenKind, value: ExprId,
+    ) -> Result<(), CodegenError> {
+        let expected = property.extension_receiver.as_ref().unwrap();
+        self.emit_property_receiver(receiver, expected);
+        let receiver_slot = self.alloc_temp(expected.clone());
+        self.cb.emit_store(expected.jvm, receiver_slot);
+        let ty = &property.info;
+        if assignment == TokenKind::Assign {
+            let actual = self.emit_expr(value)?;
+            if actual.is_never {
+                return Ok(());
+            }
+            self.coerce_to(&actual, ty);
+        } else {
+            self.cb.emit_load(expected.jvm, receiver_slot);
+            self.emit_static_property_read(property);
+            if assignment == TokenKind::PlusAssign && ty.desc == "Ljava/lang/String;" {
+                let actual = self.emit_expr(value)?;
+                if actual.is_never {
+                    return Ok(());
+                }
+                self.emit_string_concat_pair(ty, &actual);
+            } else {
+                let numeric = ty.nullable_prim.map(Self::elem_type_info).unwrap_or_else(|| ty.clone());
+                self.coerce_to(ty, &numeric);
+                let actual = self.emit_expr(value)?;
+                if actual.is_never {
+                    return Ok(());
+                }
+                self.coerce_to(&actual, &numeric);
+                self.emit_arith_op(assignment, numeric.jvm);
+                self.coerce_to(&numeric, ty);
+            }
+        }
+        let result = self.alloc_temp(ty.clone());
+        self.cb.emit_store(ty.jvm, result);
+        self.cb.emit_load(expected.jvm, receiver_slot);
+        self.cb.emit_load(ty.jvm, result);
+        let owner = property.owner_internal.as_deref().unwrap_or(&self.compiler.main_internal);
+        let method = self.cf.cp.add_methodref(owner, &format!("set${}", property.name),
+            &format!("({}{})V", expected.desc, ty.desc));
+        self.cb.emit_op_u16(op::INVOKESTATIC, method);
         Ok(())
     }
 
@@ -4996,31 +5958,27 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
 
         // Parse range expressions:
         // `a..b`, `a..<b`, `a until b`, `a downTo b`, `(range) step s`, `(range).reversed()`, `x.indices`
-        let mut step_expr: Option<ExprId> = None;
-        let mut reversed = false;
+        enum ProgressionOperation {
+            Step(ExprId),
+            Reverse,
+        }
+        let mut operations = Vec::new();
         let mut base_e = iter_e;
-
-        // Peel outer `.reversed()` and `step s` wrappers
-        for _ in 0..3 {
+        loop {
             let cur = self.unwrap_parens(base_e);
-            if let Expr::Call { callee, args, .. } = *self.compiler.file.expr(cur) {
-                if let Expr::MemberAccess {
-                    receiver, member, ..
-                } = *self.compiler.file.expr(callee)
-                {
-                    let mname = self.compiler.file.str(member.name);
-                    if mname == "step" && args.len == 1 {
-                        step_expr = Some(self.compiler.file.args(args)[0].value);
-                        base_e = receiver;
-                        continue;
-                    } else if mname == "reversed" && args.len == 0 {
-                        reversed = !reversed;
-                        base_e = receiver;
-                        continue;
-                    }
-                }
-            }
-            break;
+            let Expr::Call { callee, args, .. } = *self.compiler.file.expr(cur) else {
+                break;
+            };
+            let Expr::MemberAccess { receiver, member, .. } = *self.compiler.file.expr(callee) else {
+                break;
+            };
+            let operation = match (self.compiler.file.str(member.name), args.len) {
+                ("step", 1) => ProgressionOperation::Step(self.compiler.file.args(args)[0].value),
+                ("reversed", 0) => ProgressionOperation::Reverse,
+                _ => break,
+            };
+            operations.push(operation);
+            base_e = receiver;
         }
         base_e = self.unwrap_parens(base_e);
 
@@ -5076,157 +6034,127 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 _ => None,
             };
 
-        if let Some((start_e_opt, end_e_opt, indices_recv, inclusive, mut is_down)) = range_spec {
-            // Detect Char or Long range vs Int range
-            let (is_char, is_long) = if let (Some(se), Some(ee)) = (start_e_opt, end_e_opt) {
-                let sg = self.guess_expr_type(se);
-                let eg = self.guess_expr_type(ee);
-                (
-                    sg.jvm == JvmType::Char || eg.jvm == JvmType::Char,
-                    sg.jvm == JvmType::Long || eg.jvm == JvmType::Long,
-                )
-            } else {
-                (false, false)
-            };
-
-            if is_long {
-                let idx_slot = self.alloc_local(&var_name, TypeInfo::primitive(JvmType::Long, "J"));
-                let end_slot = self.alloc_temp(TypeInfo::primitive(JvmType::Long, "J"));
-                let step_slot = self.alloc_temp(TypeInfo::primitive(JvmType::Long, "J"));
-                let st_info = self.emit_expr(start_e_opt.unwrap())?;
-                self.coerce_to(&st_info, &TypeInfo::primitive(JvmType::Long, "J"));
-                let en_info = self.emit_expr(end_e_opt.unwrap())?;
-                self.coerce_to(&en_info, &TypeInfo::primitive(JvmType::Long, "J"));
-                if !inclusive {
-                    self.cb.emit_u8(op::LCONST_1);
-                    self.cb.emit_u8(op::LSUB);
+        if let Some((start_e, end_e, indices_recv, inclusive, mut descending)) = range_spec {
+            let long_type = Self::elem_type_info(JvmType::Long);
+            let cursor = self.alloc_temp(long_type.clone());
+            let last = self.alloc_temp(long_type.clone());
+            let step = self.alloc_temp(long_type.clone());
+            let element_type = if let Some(receiver) = indices_recv {
+                self.cb.emit_u8(op::LCONST_0);
+                self.cb.emit_store(JvmType::Long, cursor);
+                let receiver_type = self.emit_expr(receiver)?;
+                if receiver_type.is_never {
+                    self.locals.pop();
+                    return Ok(());
                 }
-                if reversed {
-                    self.cb.emit_store(JvmType::Long, idx_slot);
-                    self.cb.emit_store(JvmType::Long, end_slot);
-                    is_down = !is_down;
-                } else {
-                    self.cb.emit_store(JvmType::Long, end_slot);
-                    self.cb.emit_store(JvmType::Long, idx_slot);
-                }
-                if let Some(se) = step_expr {
-                    let si = self.emit_expr(se)?;
-                    self.coerce_to(&si, &TypeInfo::primitive(JvmType::Long, "J"));
-                } else {
-                    self.cb.emit_u8(op::LCONST_1);
-                }
-                if is_down {
-                    self.cb.emit_u8(op::LNEG);
-                }
-                self.cb.emit_store(JvmType::Long, step_slot);
-
-                let loop_top = self.cb.pc();
-                self.cb.emit_load(JvmType::Long, idx_slot);
-                self.cb.emit_load(JvmType::Long, end_slot);
-                self.cb.emit_u8(op::LCMP);
-                let exit_br = self
-                    .cb
-                    .emit_branch(if is_down { op::IFLT } else { op::IFGT });
-                self.loop_stack.push(LoopTarget {
-                    label: loop_label,
-                    continue_pc: None,
-                    continue_patches: Vec::new(),
-                    break_patches: Vec::new(),
-                });
-                let b_ty = self.emit_expr_ctx(body, false)?;
-                self.emit_pop(&b_ty);
-                let lt = self.loop_stack.pop().unwrap();
-                for p in lt.continue_patches {
-                    self.cb.patch_branch(p);
-                }
-                self.cb.emit_load(JvmType::Long, idx_slot);
-                self.cb.emit_load(JvmType::Long, step_slot);
-                self.cb.emit_u8(op::LADD);
-                self.cb.emit_store(JvmType::Long, idx_slot);
-                self.cb.emit_branch_to(op::GOTO, loop_top);
-                self.cb.patch_branch(exit_br);
-                for bp in lt.break_patches {
-                    self.cb.patch_branch(bp);
-                }
-                self.locals.pop();
-                return Ok(());
-            }
-
-            let var_ti = if is_char {
-                TypeInfo::primitive(JvmType::Char, "C")
-            } else {
-                TypeInfo::primitive(JvmType::Int, "I")
-            };
-            let idx_slot = self.alloc_local(&var_name, var_ti);
-            let end_slot = self.alloc_temp(TypeInfo::primitive(JvmType::Int, "I"));
-            if let Some(recv_e) = indices_recv {
-                self.cb.emit_u8(op::ICONST_0);
-                let ri = self.emit_expr(recv_e)?;
-                if ri.array_elem.is_some() {
+                if receiver_type.array_elem.is_some() {
                     self.cb.emit_u8(op::ARRAYLENGTH);
-                } else if ri.desc == "Ljava/lang/String;" {
-                    let m = self.cf.cp.add_methodref("java/lang/String", "length", "()I");
-                    self.cb.emit_op_u16(op::INVOKEVIRTUAL, m);
+                } else if receiver_type.desc == "Ljava/lang/String;" {
+                    let length = self.cf.cp.add_methodref("java/lang/String", "length", "()I");
+                    self.cb.emit_op_u16(op::INVOKEVIRTUAL, length);
+                } else if matches!(receiver_type.internal_class.as_deref(), Some("java/lang/CharSequence" | "java/lang/StringBuilder")) {
+                    let length = self.cf.cp.add_interface_methodref("java/lang/CharSequence", "length", "()I");
+                    self.cb.emit_invoke_interface(length, 1);
                 } else {
-                    let m = self
-                        .cf
-                        .cp
-                        .add_interface_methodref("java/util/Collection", "size", "()I");
-                    self.cb.emit_invoke_interface(m, 1);
+                    let size = self.cf.cp.add_interface_methodref("java/util/Collection", "size", "()I");
+                    self.cb.emit_invoke_interface(size, 1);
                 }
-                if reversed {
-                    self.cb.emit_u8(op::ICONST_1);
-                    self.cb.emit_u8(op::ISUB);
-                    self.cb.emit_store(JvmType::Int, idx_slot);
-                    self.cb.emit_store(JvmType::Int, end_slot);
-                    is_down = true;
-                } else {
-                    self.cb.emit_store(JvmType::Int, end_slot);
-                    self.cb.emit_store(JvmType::Int, idx_slot);
-                }
+                self.cb.emit_u8(op::I2L);
+                self.cb.emit_store(JvmType::Long, last);
+                Self::elem_type_info(JvmType::Int)
             } else {
-                let st_info = self.emit_expr(start_e_opt.unwrap())?;
-                self.coerce_to(&st_info, &TypeInfo::primitive(JvmType::Int, "I"));
-                let en_info = self.emit_expr(end_e_opt.unwrap())?;
-                self.coerce_to(&en_info, &TypeInfo::primitive(JvmType::Int, "I"));
-                if reversed {
-                    if !inclusive {
-                        self.cb.emit_u8(op::ICONST_1);
-                        self.cb.emit_u8(op::ISUB);
-                    }
-                    self.cb.emit_store(JvmType::Int, idx_slot);
-                    self.cb.emit_store(JvmType::Int, end_slot);
-                    is_down = !is_down;
+                let start_type = self.emit_expr(start_e.unwrap())?;
+                if start_type.is_never {
+                    self.locals.pop();
+                    return Ok(());
+                }
+                self.coerce_to(&start_type, &long_type);
+                self.cb.emit_store(JvmType::Long, cursor);
+                let end_type = self.emit_expr(end_e.unwrap())?;
+                if end_type.is_never {
+                    self.locals.pop();
+                    return Ok(());
+                }
+                self.coerce_to(&end_type, &long_type);
+                self.cb.emit_store(JvmType::Long, last);
+                Self::elem_type_info(JvmCompiler::progression_kind(start_type.jvm, end_type.jvm))
+            };
+            if !inclusive {
+                // A half-open range ending at Long.MIN_VALUE is empty. Normalize it
+                // before subtracting one, so it also stays empty when reversed.
+                let min_branch = if element_type.jvm == JvmType::Long {
+                    self.cb.emit_load(JvmType::Long, last);
+                    self.cb.emit_push_long(&mut self.cf.cp, i64::MIN);
+                    self.cb.emit_u8(op::LCMP);
+                    Some(self.cb.emit_branch(op::IFEQ))
                 } else {
-                    self.cb.emit_store(JvmType::Int, end_slot);
-                    self.cb.emit_store(JvmType::Int, idx_slot);
+                    None
+                };
+                self.cb.emit_load(JvmType::Long, last);
+                self.cb.emit_u8(op::LCONST_1);
+                self.cb.emit_u8(op::LSUB);
+                self.cb.emit_store(JvmType::Long, last);
+                if let Some(branch) = min_branch {
+                    let done = self.cb.emit_branch(op::GOTO);
+                    self.cb.patch_branch(branch);
+                    self.cb.emit_u8(op::LCONST_1);
+                    self.cb.emit_store(JvmType::Long, cursor);
+                    self.cb.emit_u8(op::LCONST_0);
+                    self.cb.emit_store(JvmType::Long, last);
+                    self.cb.patch_branch(done);
+                }
+            }
+            self.cb.emit_u8(op::LCONST_1);
+            if descending {
+                self.cb.emit_u8(op::LNEG);
+            }
+            self.cb.emit_store(JvmType::Long, step);
+            for operation in operations.into_iter().rev() {
+                match operation {
+                    ProgressionOperation::Reverse => {
+                        self.cb.emit_load(JvmType::Long, cursor);
+                        self.cb.emit_load(JvmType::Long, last);
+                        self.cb.emit_store(JvmType::Long, cursor);
+                        self.cb.emit_store(JvmType::Long, last);
+                        self.cb.emit_load(JvmType::Long, step);
+                        self.cb.emit_u8(op::LNEG);
+                        self.cb.emit_store(JvmType::Long, step);
+                        descending = !descending;
+                    }
+                    ProgressionOperation::Step(expr) => {
+                        let actual = self.emit_expr(expr)?;
+                        if actual.is_never {
+                            self.locals.pop();
+                            return Ok(());
+                        }
+                        self.coerce_to(&actual, &long_type);
+                        self.compiler.needs_int_range_cls = true;
+                        let runtime = format!("{}K3IntRange", self.compiler.pkg_prefix);
+                        let check = self.cf.cp.add_methodref(&runtime, "checkStep", "(J)J");
+                        self.cb.emit_op_u16(op::INVOKESTATIC, check);
+                        if descending {
+                            self.cb.emit_u8(op::LNEG);
+                        }
+                        self.cb.emit_store(JvmType::Long, step);
+                        self.cb.emit_load(JvmType::Long, cursor);
+                        self.cb.emit_load(JvmType::Long, last);
+                        self.cb.emit_load(JvmType::Long, step);
+                        let reachable_last = self.cf.cp.add_methodref(&runtime, "reachableLast", "(JJJ)J");
+                        self.cb.emit_op_u16(op::INVOKESTATIC, reachable_last);
+                        self.cb.emit_store(JvmType::Long, last);
+                    }
                 }
             }
 
-            let step_slot_opt = if let Some(se) = step_expr {
-                let sl = self.alloc_temp(TypeInfo::primitive(JvmType::Int, "I"));
-                let si = self.emit_expr(se)?;
-                self.coerce_to(&si, &TypeInfo::primitive(JvmType::Int, "I"));
-                if is_down {
-                    self.cb.emit_u8(op::INEG);
-                }
-                self.cb.emit_store(JvmType::Int, sl);
-                Some(sl)
-            } else {
-                None
-            };
-
+            self.cb.emit_load(JvmType::Long, cursor);
+            self.cb.emit_load(JvmType::Long, last);
+            self.cb.emit_u8(op::LCMP);
+            let empty = self.cb.emit_branch(if descending { op::IFLT } else { op::IFGT });
             let loop_top = self.cb.pc();
-            self.cb.emit_load(JvmType::Int, idx_slot);
-            self.cb.emit_load(JvmType::Int, end_slot);
-            let exit_op = if is_down {
-                op::IF_ICMPLT
-            } else if inclusive || reversed {
-                op::IF_ICMPGT
-            } else {
-                op::IF_ICMPGE
-            };
-            let exit_br = self.cb.emit_branch(exit_op);
+            let var_slot = self.alloc_local(&var_name, element_type.clone());
+            self.cb.emit_load(JvmType::Long, cursor);
+            self.coerce_to(&long_type, &element_type);
+            self.cb.emit_store(element_type.jvm, var_slot);
 
             self.loop_stack.push(LoopTarget {
                 label: loop_label,
@@ -5234,26 +6162,26 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 continue_patches: Vec::new(),
                 break_patches: Vec::new(),
             });
-
-            let b_ty = self.emit_expr_ctx(body, false)?;
-            self.emit_pop(&b_ty);
-
-            let lt = self.loop_stack.pop().unwrap();
-            for p in lt.continue_patches {
-                self.cb.patch_branch(p);
+            let body_type = self.emit_expr_ctx(body, false)?;
+            self.emit_pop(&body_type);
+            let target = self.loop_stack.pop().unwrap();
+            for branch in target.continue_patches {
+                self.cb.patch_branch(branch);
             }
-            if let Some(sl) = step_slot_opt {
-                self.cb.emit_load(JvmType::Int, idx_slot);
-                self.cb.emit_load(JvmType::Int, sl);
-                self.cb.emit_u8(op::IADD);
-                self.cb.emit_store(JvmType::Int, idx_slot);
-            } else {
-                self.cb.emit_iinc_u16(idx_slot, if is_down { -1 } else { 1 });
-            }
+            // The last reachable value may be MIN_VALUE or MAX_VALUE.
+            self.cb.emit_load(JvmType::Long, cursor);
+            self.cb.emit_load(JvmType::Long, last);
+            self.cb.emit_u8(op::LCMP);
+            let finished = self.cb.emit_branch(op::IFEQ);
+            self.cb.emit_load(JvmType::Long, cursor);
+            self.cb.emit_load(JvmType::Long, step);
+            self.cb.emit_u8(op::LADD);
+            self.cb.emit_store(JvmType::Long, cursor);
             self.cb.emit_branch_to(op::GOTO, loop_top);
-            self.cb.patch_branch(exit_br);
-            for bp in lt.break_patches {
-                self.cb.patch_branch(bp);
+            self.cb.patch_branch(empty);
+            self.cb.patch_branch(finished);
+            for branch in target.break_patches {
+                self.cb.patch_branch(branch);
             }
             self.locals.pop();
             return Ok(());
@@ -5348,28 +6276,26 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             for bp in lt.break_patches {
                 self.cb.patch_branch(bp);
             }
-        } else if iter_ty.desc == "Ljava/lang/String;" {
-            // `for (c in str)` -> iterate charAt(0..length-1)!
-            let str_slot = self.alloc_temp(iter_ty);
-            self.cb.emit_store(JvmType::Ref, str_slot);
-            let len_slot = self.alloc_temp(TypeInfo::primitive(JvmType::Int, "I"));
-            self.cb.emit_load(JvmType::Ref, str_slot);
-            let m_len = self.cf.cp.add_methodref("java/lang/String", "length", "()I");
-            self.cb.emit_op_u16(op::INVOKEVIRTUAL, m_len);
-            self.cb.emit_store(JvmType::Int, len_slot);
-            let idx_slot = self.alloc_temp(TypeInfo::primitive(JvmType::Int, "I"));
+        } else if matches!(iter_ty.internal_class.as_deref(),
+            Some("java/lang/String" | "java/lang/CharSequence" | "java/lang/StringBuilder"))
+        {
+            // Mutable character sequences can change length while the body runs.
+            let text = self.alloc_temp(iter_ty);
+            self.cb.emit_store(JvmType::Ref, text);
+            let index = self.alloc_temp(Self::elem_type_info(JvmType::Int));
             self.cb.emit_u8(op::ICONST_0);
-            self.cb.emit_store(JvmType::Int, idx_slot);
-            let var_slot = self.alloc_local(&var_name, TypeInfo::primitive(JvmType::Char, "C"));
-
+            self.cb.emit_store(JvmType::Int, index);
+            let var_slot = self.alloc_local(&var_name, Self::elem_type_info(JvmType::Char));
             let top = self.cb.pc();
-            self.cb.emit_load(JvmType::Int, idx_slot);
-            self.cb.emit_load(JvmType::Int, len_slot);
+            self.cb.emit_load(JvmType::Int, index);
+            self.cb.emit_load(JvmType::Ref, text);
+            let len = self.cf.cp.add_interface_methodref("java/lang/CharSequence", "length", "()I");
+            self.cb.emit_invoke_interface(len, 1);
             let exit_br = self.cb.emit_branch(op::IF_ICMPGE);
-            self.cb.emit_load(JvmType::Ref, str_slot);
-            self.cb.emit_load(JvmType::Int, idx_slot);
-            let m_ch = self.cf.cp.add_methodref("java/lang/String", "charAt", "(I)C");
-            self.cb.emit_op_u16(op::INVOKEVIRTUAL, m_ch);
+            self.cb.emit_load(JvmType::Ref, text);
+            self.cb.emit_load(JvmType::Int, index);
+            let char_at = self.cf.cp.add_interface_methodref("java/lang/CharSequence", "charAt", "(I)C");
+            self.cb.emit_invoke_interface(char_at, 2);
             self.cb.emit_store(JvmType::Char, var_slot);
 
             self.loop_stack.push(LoopTarget {
@@ -5384,7 +6310,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             for p in lt.continue_patches {
                 self.cb.patch_branch(p);
             }
-            self.cb.emit_iinc_u16(idx_slot, 1);
+            self.cb.emit_iinc_u16(index, 1);
             self.cb.emit_branch_to(op::GOTO, top);
             self.cb.patch_branch(exit_br);
             for bp in lt.break_patches {
@@ -5396,10 +6322,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 .internal_class
                 .as_deref()
                 .and_then(|c| self.compiler.find_class_method(c, "iterator", 0));
-            let is_range = iter_ty
-                .internal_class
-                .as_deref()
-                .is_some_and(|c| c.ends_with("K3IntRange"));
+            let range_element = JvmCompiler::progression_element(&iter_ty);
             let it_ti = if let Some((owner, is_if, msig)) = custom_iter {
                 if is_if {
                     let m = self.cf.cp.add_interface_methodref(&owner, &msig.name, &msig.desc);
@@ -5428,8 +6351,8 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 .internal_class
                 .as_deref()
                 .and_then(|c| self.compiler.find_class_method(c, "next", 0));
-            let elem_ti = if is_range {
-                TypeInfo::primitive(JvmType::Int, "I")
+            let elem_ti = if let Some(element) = range_element {
+                Self::elem_type_info(element)
             } else if let Some((_, _, ref nsig)) = custom_next {
                 nsig.ret.clone()
             } else {
@@ -5472,7 +6395,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                     .cp
                     .add_interface_methodref("java/util/Iterator", "next", "()Ljava/lang/Object;");
                 self.cb.emit_invoke_interface(m_nx, 1);
-                if is_range {
+                if range_element.is_some() {
                     self.coerce_to(&TypeInfo::reference("java/lang/Object"), &elem_ti);
                 }
             }
@@ -5578,6 +6501,15 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
     }
 
     fn emit_expr_ctx(&mut self, eid: ExprId, need_value: bool) -> Result<TypeInfo, CodegenError> {
+        self.emit_expr_in_position(eid, need_value, false)
+    }
+
+    fn emit_expr_in_position(
+        &mut self,
+        eid: ExprId,
+        need_value: bool,
+        tail_position: bool,
+    ) -> Result<TypeInfo, CodegenError> {
         let expr = *self.compiler.file.expr(eid);
         match expr {
             Expr::IntLit { raw, value, .. } => {
@@ -5672,7 +6604,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             Expr::Ident(id) => {
                 let name = self.compiler.file.str(id.name).to_string();
                 if let Some(lv) = self.find_local(&name) {
-                    self.cb.emit_load(lv.info.jvm, lv.slot);
+                    self.load_local(&lv);
                     return Ok(lv.info);
                 }
                 if let Some(ref this_cls) = self.this_internal.clone() {
@@ -5721,23 +6653,42 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         }
                     }
                 }
-                if let Some(top) = self.compiler.top_props.get(&name).cloned() {
-                    if top.has_getter {
-                        let m = self.cf.cp.add_methodref(
-                            &self.compiler.main_internal,
-                            &format!("get${name}"),
-                            &format!("(){}", top.info.desc),
-                        );
-                        self.cb.emit_op_u16(op::INVOKESTATIC, m);
-                    } else {
-                        let fr = self.cf.cp.add_fieldref(
-                            &self.compiler.main_internal,
-                            &name,
-                            &top.info.desc,
-                        );
-                        self.cb.emit_op_u16(op::GETSTATIC, fr);
+                if name == "size" {
+                    if let Some(receiver) = self.find_local("this") {
+                        let interface = match receiver.info.internal_class.as_deref() {
+                            Some("java/util/Map" | "java/util/HashMap" | "java/util/LinkedHashMap") => Some("java/util/Map"),
+                            Some("java/util/Collection" | "java/util/List" | "java/util/ArrayList"
+                                | "java/util/Set" | "java/util/LinkedHashSet") => Some("java/util/Collection"),
+                            _ => None,
+                        };
+                        if let Some(interface) = interface {
+                            self.cb.emit_load(JvmType::Ref, receiver.slot);
+                            let method = self.cf.cp.add_interface_methodref(interface, "size", "()I");
+                            self.cb.emit_invoke_interface(method, 1);
+                            return Ok(TypeInfo::primitive(JvmType::Int, "I"));
+                        }
                     }
+                }
+                if let Some(top) = self.compiler.top_props.get(&name).cloned() {
+                    self.emit_static_property_read(&top);
                     return Ok(top.info);
+                }
+                if let Some(receiver) = self.find_local("this") {
+                    if let Some(property) = self.compiler.extension_property(&name, &receiver.info).cloned() {
+                        self.cb.emit_load(receiver.info.jvm, receiver.slot);
+                        self.emit_property_receiver(&receiver.info, property.extension_receiver.as_ref().unwrap());
+                        self.emit_static_property_read(&property);
+                        return Ok(property.info);
+                    }
+                }
+                if matches!(name.as_str(), "Unit" | "EmptyCoroutineContext")
+                    && !self.compiler.classes.contains_key(&name)
+                {
+                    let class = if name == "Unit" { "kotlin/Unit" } else { "kotlin/coroutines/EmptyCoroutineContext" };
+                    let info = TypeInfo::reference(class);
+                    let singleton = self.cf.cp.add_fieldref(class, "INSTANCE", &info.desc);
+                    self.cb.emit_op_u16(op::GETSTATIC, singleton);
+                    return Ok(info);
                 }
                 // Singleton `object Foo` -> `GETSTATIC Foo.INSTANCE`!
                 if let Some(cm) = self.compiler.classes.get(&name).cloned() {
@@ -5773,7 +6724,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             }
             Expr::This { .. } => {
                 if let Some(lv) = self.find_local("this") {
-                    self.cb.emit_load(lv.info.jvm, lv.slot);
+                    self.load_local(&lv);
                     return Ok(lv.info);
                 }
                 self.cb.emit_load(JvmType::Ref, 0);
@@ -5793,9 +6744,10 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                     .unwrap_or_else(|| "java/lang/Object".to_string());
                 Ok(TypeInfo::reference(&sup))
             }
-            Expr::Parenthesized { inner, .. } => self.emit_expr_ctx(inner, need_value),
-            Expr::Labeled { expr: inner, .. } => self.emit_expr_ctx(inner, need_value),
-            Expr::Block(bid) => self.emit_block(bid, need_value),
+            Expr::Parenthesized { inner, .. } | Expr::Labeled { expr: inner, .. } => {
+                self.emit_expr_in_position(inner, need_value, tail_position)
+            }
+            Expr::Block(bid) => self.emit_block_in_position(bid, need_value, tail_position),
             Expr::Unary {
                 op: u_op, operand, ..
             } => self.emit_unary(u_op, operand),
@@ -5804,13 +6756,14 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 op: b_op,
                 right,
                 ..
-            } => self.emit_binary(left, b_op, right),
+            } => self.emit_binary(left, b_op, right, tail_position),
             Expr::Call {
                 callee,
+                type_args,
                 args,
                 trailing_lambda,
                 ..
-            } => self.emit_call(callee, args, trailing_lambda),
+            } => self.emit_call(callee, type_args, args, trailing_lambda, tail_position),
             Expr::MemberAccess {
                 receiver,
                 member,
@@ -5900,7 +6853,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 self.coerce_to(&ct, &TypeInfo::primitive(JvmType::Boolean, "Z"));
                 let else_br = self.cb.emit_branch(op::IFEQ);
                 if !need_value || else_branch.is_none() {
-                    let then_ti = self.emit_expr_ctx(then_branch, false)?;
+                    let then_ti = self.emit_expr_in_position(then_branch, false, tail_position)?;
                     self.emit_pop(&then_ti);
                     if let Some(eb) = else_branch {
                         let end_br = if !then_ti.is_never {
@@ -5909,7 +6862,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                             None
                         };
                         self.cb.patch_branch(else_br);
-                        let else_ti = self.emit_expr_ctx(eb, false)?;
+                        let else_ti = self.emit_expr_in_position(eb, false, tail_position)?;
                         self.emit_pop(&else_ti);
                         if let Some(ep) = end_br {
                             self.cb.patch_branch(ep);
@@ -5928,7 +6881,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 let target_ti = JvmCompiler::unify_types(&then_guess, &else_guess);
                 let use_val = target_ti.jvm != JvmType::Void && !target_ti.is_never;
 
-                let then_ti = self.emit_expr_ctx(then_branch, use_val)?;
+                let then_ti = self.emit_expr_in_position(then_branch, use_val, tail_position)?;
                 if !then_ti.is_never {
                     if use_val {
                         self.coerce_to(&then_ti, &target_ti);
@@ -5942,7 +6895,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                     None
                 };
                 self.cb.patch_branch(else_br);
-                let else_ti = self.emit_expr_ctx(eb, use_val)?;
+                let else_ti = self.emit_expr_in_position(eb, use_val, tail_position)?;
                 if !else_ti.is_never {
                     if use_val {
                         self.coerce_to(&else_ti, &target_ti);
@@ -5966,16 +6919,22 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 subject_var,
                 entries,
                 ..
-            } => self.emit_when(subject, subject_var, entries, need_value),
+            } => self.emit_when(subject, subject_var, entries, need_value, tail_position),
             Expr::TryCatch {
                 try_block,
                 catch_clauses,
                 finally_block,
                 ..
-            } => self.emit_try_catch(try_block, catch_clauses, finally_block, need_value),
-            Expr::Return { value, .. } => {
+            } => {
+                // A recursive call in a try, catch, or finally must remain a call.
+                let tail_call = self.tail_call.take();
+                let result = self.emit_try_catch(try_block, catch_clauses, finally_block, need_value);
+                self.tail_call = tail_call;
+                result
+            }
+            Expr::Return { value, label, .. } => {
                 if let Some(v) = value {
-                    let got = self.emit_expr(v)?;
+                    let got = self.emit_expr_in_position(v, true, label.is_none())?;
                     if !got.is_never {
                         if self.ret_info.jvm == JvmType::Void {
                             self.emit_pop(&got);
@@ -6095,7 +7054,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                     };
                     return Ok(res);
                 }
-                let is_nullable_target = matches!(*self.compiler.file.type_ref(type_ref), TypeRef::Nullable { .. });
+                let is_nullable_target = self.compiler.type_can_be_null(type_ref);
                 if let Some(ref cls) = target.internal_class {
                     let _ = self.emit_box(&got);
                     if !is_nullable_target {
@@ -6132,11 +7091,12 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 ..
             } => self.emit_object_literal(super_types, init_blocks, members),
             Expr::CallableRef {
+                receiver_type,
                 receiver_expr,
                 member,
                 is_class_ref,
                 ..
-            } => self.emit_callable_ref(receiver_expr, member, is_class_ref),
+            } => self.emit_callable_ref(receiver_type, receiver_expr, member, is_class_ref),
             Expr::AssignmentExpr {
                 target,
                 op: tok_op,
@@ -6378,6 +7338,8 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         | "java/util/function/Supplier"
                         | "java/util/function/Consumer"
                         | "java/util/function/Predicate"
+                        | coroutines::CONTINUATION
+                        | "kotlin/coroutines/jvm/internal/CoroutineStackFrame"
                 ) {
                     interfaces.push(si.clone());
                 }
@@ -6404,6 +7366,8 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         .unwrap_or_else(|| TypeInfo::reference("java/lang/Object"));
                     cf.add_field(ACC_PUBLIC, &pname, &info.desc);
                     fields.push(FieldSig {
+                        owner_internal: None,
+                        extension_receiver: None,
                         name: pname,
                         info,
                         has_getter: p.getter.is_some(),
@@ -6439,6 +7403,8 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         params,
                         param_names: pnames,
                         param_defaults: pdefs,
+                        linked_defaults: None,
+                        reflected_parameters: Vec::new(),
                         vararg_idx: None,
                         ret,
                         has_receiver: false,
@@ -6449,6 +7415,53 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 }
                 _ => {}
             }
+        }
+
+        let mut captures = Vec::new();
+        let own_names: FastMap<String, ()> = fields.iter().map(|field| (field.name.clone(), ())).collect();
+        for &id in &member_ids {
+            let mut seen = own_names.clone();
+            match *self.compiler.file.decl(id) {
+                Declaration::Property(property) => {
+                    if let Some(initializer) = property.initializer {
+                        self.walk_expr_idents(initializer, &mut seen, &mut captures);
+                    }
+                }
+                Declaration::Function(function) => {
+                    for param in self.compiler.file.params(function.params) {
+                        seen.insert(self.compiler.file.str(param.name.name).to_owned(), ());
+                    }
+                    match function.body {
+                        Some(FunctionBody::Block(body)) => self.walk_block_idents(body, &mut seen, &mut captures),
+                        Some(FunctionBody::Expr(expr)) => self.walk_expr_idents(expr, &mut seen, &mut captures),
+                        None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &body in self.compiler.file.block_ids(init_blocks) {
+            self.walk_block_idents(body, &mut own_names.clone(), &mut captures);
+        }
+        for arg in &super_args {
+            self.walk_expr_idents(arg.value, &mut FastMap::default(), &mut captures);
+        }
+        // Reified operands appear in the type AST rather than the expression walker.
+        for scope in self.locals.iter().rev() {
+            let mut type_bindings: Vec<_> = scope.iter().filter(|(name, _)| name.starts_with("$k3type$")).collect();
+            type_bindings.sort_by_key(|(name, _)| *name);
+            captures.extend(type_bindings.into_iter().map(|(name, local)| (name.clone(), local.clone())));
+        }
+        let mut seen = FastMap::default();
+        captures.retain(|(name, _)| seen.insert(name.clone(), ()).is_none());
+        let mut ctor_desc = String::from("(");
+        for (index, (_, local)) in captures.iter().enumerate() {
+            cf.add_field(ACC_PRIVATE | ACC_FINAL, &format!("cap${index}"), local.storage_desc());
+            ctor_desc.push_str(local.storage_desc());
+        }
+        ctor_desc.push_str(")V");
+        if !captures.is_empty() {
+            self.compiler.anonymous_captures.insert(anon_name.clone(), captures.clone());
         }
 
         // Register meta so `this` field/method access works inside anonymous class
@@ -6462,9 +7475,10 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             super_internal: super_internal.clone(),
             super_name: None,
             interfaces: interfaces.clone(),
-            ctor_desc: "()V".to_string(),
+            ctor_desc: ctor_desc.clone(),
             ctor_params: Vec::new(),
             ctor_defaults: Vec::new(),
+            linked_ctor_defaults: None,
             ctor_vararg_idx: None,
             secondary_ctors: Vec::new(),
             fields: fields.clone(),
@@ -6472,7 +7486,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             enum_entries: Vec::new(),
             companion_internal: None,
             companion_name: None,
-            decl_id: DeclId(0),
+            decl_id: None,
         };
         self.compiler
             .classes_by_internal
@@ -6486,11 +7500,15 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             "this".to_string(),
             LocalVar {
                 slot: 0,
-                info: TypeInfo::reference(&anon_name),
+                info: TypeInfo::reference(&anon_name), cell: false
             },
         );
         let mut next_s = 1u16;
-        let mut max_l = 4u16;
+        for (name, local) in &captures {
+            init_locals[0].insert(name.clone(), LocalVar { slot: next_s, info: local.info.clone(), cell: local.cell });
+            next_s += local.storage_jvm().slots();
+        }
+        let mut max_l = next_s.max(4);
         let mut lp = Vec::new();
         let mut fn_s = Vec::new();
         let void_ret = TypeInfo::void();
@@ -6508,6 +7526,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 local_fns: FastMap::default(),
                 this_internal: Some(anon_name.clone()),
                 ret_info: &void_ret,
+                tail_call: None,
             };
             let pt: Vec<TypeInfo> = sm.ctor_params.iter().map(|f| f.info.clone()).collect();
             let pn: Vec<String> = sm.ctor_params.iter().map(|f| f.name.clone()).collect();
@@ -6517,6 +7536,13 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
         } else {
             let s_init = cf.cp.add_methodref(&super_internal, "<init>", "()V");
             init_cb.emit_op_u16(op::INVOKESPECIAL, s_init);
+        }
+        for (index, (name, local)) in captures.iter().enumerate() {
+            let parameter = &init_locals[0][name];
+            init_cb.emit_load(JvmType::Ref, 0);
+            init_cb.emit_load(local.storage_jvm(), parameter.slot);
+            let field = cf.cp.add_fieldref(&anon_name, &format!("cap${index}"), local.storage_desc());
+            init_cb.emit_op_u16(op::PUTFIELD, field);
         }
         for &mid in &member_ids {
             if let Declaration::Property(p) = *self.compiler.file.decl(mid) {
@@ -6535,6 +7561,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                             local_fns: FastMap::default(),
                             this_internal: Some(anon_name.clone()),
                             ret_info: &void_ret,
+                            tail_call: None,
                         };
                         mg.cb.emit_load(JvmType::Ref, 0);
                         let got = mg.emit_expr(init_e)?;
@@ -6558,11 +7585,12 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 local_fns: FastMap::default(),
                 this_internal: Some(anon_name.clone()),
                 ret_info: &void_ret,
+                tail_call: None,
             };
             let _ = mg.emit_block(ib, false)?;
         }
         init_cb.emit_u8(op::RETURN);
-        cf.add_method(ACC_PUBLIC, "<init>", "()V", Some(init_cb.finish(32, max_l.max(4))));
+        cf.add_method(ACC_PUBLIC, "<init>", &ctor_desc, Some(init_cb.finish(32, max_l.max(4))));
 
         // Emit methods + copy transitive super-interface default methods + bridges onto anonymous class!
         let mut anon_emitted: FastMap<(String, String), ()> = FastMap::default();
@@ -6585,12 +7613,15 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 }
             }
         }
+        if let Some(class) = self.compiler.resolve_class_meta(&anon_name) {
+            self.compiler.emit_continuation_context_bridge(&mut cf, class);
+        }
         let all_ifaces = self
             .compiler
             .collect_all_super_interfaces(&interfaces, Some(&super_internal));
         for iface_int in &all_ifaces {
             if let Some(imeta) = self.compiler.resolve_class_meta(iface_int).cloned() {
-                if let Declaration::Class(ic) = *self.compiler.file.decl(imeta.decl_id) {
+                if let Some(Declaration::Class(ic)) = imeta.decl_id.map(|id| *self.compiler.file.decl(id)) {
                     let imembers = self.compiler.file.decl_ids(ic.members).to_vec();
                     let mut im_idx: FastMap<String, usize> = FastMap::default();
                     for &imid in &imembers {
@@ -6668,6 +7699,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         local_fns: FastMap::default(),
                         this_internal: Some(anon_name.clone()),
                         ret_info: &asig.ret,
+                        tail_call: None,
                     };
                     bmg.cb.emit_load(JvmType::Ref, 0);
                     let mut pslot = 1u16;
@@ -6696,42 +7728,25 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
         });
 
         let c_idx = self.cf.cp.add_class(&anon_name);
-        let init_m = self.cf.cp.add_methodref(&anon_name, "<init>", "()V");
+        let init_m = self.cf.cp.add_methodref(&anon_name, "<init>", &ctor_desc);
         self.cb.emit_op_u16(op::NEW, c_idx);
         self.cb.emit_u8(op::DUP);
+        for (_, local) in &captures {
+            self.cb.emit_load(local.storage_jvm(), local.slot);
+        }
         self.cb.emit_op_u16(op::INVOKESPECIAL, init_m);
         Ok(TypeInfo::reference(&anon_name))
     }
 
     fn emit_callable_ref(
         &mut self,
+        receiver_type: Option<TypeId>,
         receiver_expr: Option<ExprId>,
         member: Ident,
         is_class_ref: bool,
     ) -> Result<TypeInfo, CodegenError> {
         if is_class_ref {
-            // `Foo::class` -> push `Class<?>` via LDC Class constant (v49.0 supports LDC Class!)
-            let cls_int = if let Some(re) = receiver_expr {
-                if let Expr::Ident(id) = *self.compiler.file.expr(re) {
-                    let raw = self.compiler.file.str(id.name);
-                    let ti = self.compiler.name_to_type_info(raw, false);
-                    Self::boxed_internal_name(&ti)
-                } else {
-                    let ti = self.emit_expr(re)?;
-                    let _ = self.emit_box(&ti);
-                    let m = self
-                        .cf
-                        .cp
-                        .add_methodref("java/lang/Object", "getClass", "()Ljava/lang/Class;");
-                    self.cb.emit_op_u16(op::INVOKEVIRTUAL, m);
-                    return Ok(TypeInfo::reference("java/lang/Class"));
-                }
-            } else {
-                "java/lang/Object".to_string()
-            };
-            let idx = self.cf.cp.add_class(&cls_int);
-            self.cb.emit_ldc(idx);
-            return Ok(TypeInfo::reference("java/lang/Class"));
+            return self.emit_kotlin_class_literal(receiver_type, receiver_expr);
         }
         // `::foo`, `obj::foo`, `Foo::bar` callable reference -> generate Function wrapper with full arity, defaults & bound receiver!
         let mname = self.compiler.file.str(member.name).to_string();
@@ -6855,7 +7870,37 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             let rid = self.compiler.lambda_counter;
             self.compiler.lambda_counter += 1;
             let ref_cls = format!("{}$ref${rid}", self.compiler.main_internal);
-            let mut cf = ClassFileBuilder::new(&ref_cls, "java/lang/Object", ACC_PUBLIC | ACC_SUPER);
+            let bound = usize::from(bound_recv_ti.is_some());
+            let metadata = match &tgt {
+                RefTarget::TopFn(signature) => reflection::CallableReference {
+                    owner: signature.owner_internal.clone().unwrap_or_else(|| self.compiler.main_internal.clone()),
+                    name: signature.name.clone(),
+                    signature: format!("{}{}", signature.name, signature.desc),
+                    arity: signature.params.len().saturating_sub(bound * usize::from(signature.has_receiver)),
+                    property: false, top_level: true,
+                },
+                RefTarget::MemberFn(owner, _, signature) => reflection::CallableReference {
+                    owner: owner.clone(), name: signature.name.clone(),
+                    signature: format!("{}{}", signature.name, signature.desc),
+                    arity: signature.params.len() + 1 - bound, property: false, top_level: false,
+                },
+                RefTarget::Ctor(class) => reflection::CallableReference {
+                    owner: class.internal_name.clone(), name: "<init>".to_owned(),
+                    signature: format!("<init>{}", class.ctor_desc),
+                    arity: class.ctor_params.len(), property: false, top_level: false,
+                },
+                RefTarget::TopProp(field) | RefTarget::MemberField(_, field) => {
+                    let (owner, top_level) = match &tgt {
+                        RefTarget::MemberField(owner, _) => (owner.clone(), false),
+                        _ => (field.owner_internal.clone().unwrap_or_else(|| self.compiler.main_internal.clone()), true),
+                    };
+                    reflection::CallableReference {
+                        owner, name: field.name.clone(), signature: format!("get${}(){}", field.name, field.info.desc),
+                        arity: if top_level { 0 } else { 1 - bound }, property: true, top_level,
+                    }
+                }
+            };
+            let mut cf = ClassFileBuilder::new(&ref_cls, metadata.superclass(), ACC_PUBLIC | ACC_SUPER);
             cf.add_interface("java/util/function/Function");
             let mut ctor_desc = String::from("(");
             if let Some(ref bti) = bound_recv_ti {
@@ -6864,9 +7909,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             }
             ctor_desc.push_str(")V");
             let mut init_cb = CodeBuilder::new();
-            init_cb.emit_load(JvmType::Ref, 0);
-            let oi = cf.cp.add_methodref("java/lang/Object", "<init>", "()V");
-            init_cb.emit_op_u16(op::INVOKESPECIAL, oi);
+            metadata.initialize(&mut cf, &mut init_cb, bound_recv_ti.as_ref());
             if let Some(ref bti) = bound_recv_ti {
                 init_cb.emit_load(JvmType::Ref, 0);
                 init_cb.emit_load(bti.jvm, 1);
@@ -6896,6 +7939,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                     local_fns: FastMap::default(),
                     this_internal: None,
                     ret_info: &obj_ret,
+                    tail_call: None,
                 };
                 match tgt {
                     RefTarget::TopFn(sig) => {
@@ -6973,8 +8017,8 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                                 mg.cb.emit_load(p.jvm, *sl);
                             }
                         }
-                        let main_int = mg.compiler.main_internal.clone();
-                        let m = mg.cf.cp.add_methodref(&main_int, &sig.name, &sig.desc);
+                        let owner = sig.owner_internal.as_deref().unwrap_or(&mg.compiler.main_internal);
+                        let m = mg.cf.cp.add_methodref(owner, &sig.name, &sig.desc);
                         mg.cb.emit_op_u16(op::INVOKESTATIC, m);
                         if sig.ret.jvm == JvmType::Void {
                             mg.cb.emit_u8(op::ACONST_NULL);
@@ -7062,7 +8106,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         mg.cb.emit_u8(op::ARETURN);
                     }
                     RefTarget::TopProp(tp) => {
-                        let main_int = mg.compiler.main_internal.clone();
+                        let main_int = tp.owner_internal.as_deref().unwrap_or(&mg.compiler.main_internal).to_owned();
                         if tp.has_getter {
                             let m = mg.cf.cp.add_methodref(&main_int, &format!("get${}", tp.name), &format!("(){}", tp.info.desc));
                             mg.cb.emit_op_u16(op::INVOKESTATIC, m);
@@ -7105,6 +8149,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 "(Ljava/lang/Object;)Ljava/lang/Object;",
                 Some(ap.finish(32, ml.max(6))),
             );
+            metadata.emit_invocation_bridges(&mut cf, &ref_cls);
             self.compiler.entries.push(JarEntry {
                 name: format!("{ref_cls}.class"),
                 data: cf.to_bytes(),
@@ -7148,12 +8193,12 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         let name = self.compiler.file.str(id.name).to_string();
                         if let Some(lv) = self.find_local(&name) {
                             if is_post {
-                                self.cb.emit_load(lv.info.jvm, lv.slot);
+                                self.load_local(&lv);
                             }
-                            if lv.info.jvm == JvmType::Int {
+                            if lv.info.jvm == JvmType::Int && !lv.cell {
                                 self.cb.emit_iinc_u16(lv.slot, delta);
                             } else if lv.info.jvm == JvmType::Ref {
-                                self.cb.emit_load(JvmType::Ref, lv.slot);
+                                self.load_local(&lv);
                                 if let Some(ref ci) = lv.info.internal_class {
                                     if let Some((owner, is_if, msig)) = self.compiler.find_class_method(ci, op_fn, 0) {
                                         if is_if {
@@ -7164,7 +8209,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                                             self.cb.emit_op_u16(op::INVOKEVIRTUAL, m);
                                         }
                                         self.coerce_to(&msig.ret, &lv.info);
-                                        self.cb.emit_store(JvmType::Ref, lv.slot);
+                                        self.store_local(&lv);
                                     } else {
                                         let num_ti = Self::elem_type_info(lv.info.nullable_prim.unwrap_or(JvmType::Int));
                                         self.coerce_to(&lv.info, &num_ti);
@@ -7172,13 +8217,13 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                                         self.cb.emit_u8(if delta > 0 { op::IADD } else { op::ISUB });
                                         let boxed = self.emit_box(&num_ti);
                                         self.coerce_to(&boxed, &lv.info);
-                                        self.cb.emit_store(JvmType::Ref, lv.slot);
+                                        self.store_local(&lv);
                                     }
                                 } else {
-                                    self.cb.emit_store(JvmType::Ref, lv.slot);
+                                    self.store_local(&lv);
                                 }
                             } else {
-                                self.cb.emit_load(lv.info.jvm, lv.slot);
+                                self.load_local(&lv);
                                 match lv.info.jvm {
                                     JvmType::Long => {
                                         self.cb.emit_u8(op::LCONST_1);
@@ -7204,18 +8249,18 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                                         }
                                     }
                                 }
-                                self.cb.emit_store(lv.info.jvm, lv.slot);
+                                self.store_local(&lv);
                             }
                             if !is_post {
-                                self.cb.emit_load(lv.info.jvm, lv.slot);
+                                self.load_local(&lv);
                             }
                             return Ok(lv.info);
                         }
                         // Support `++topVar` / `topVar++`!
                         if let Some(top) = self.compiler.top_props.get(&name).cloned() {
                             let fr = self.cf.cp.add_fieldref(
-                                &self.compiler.main_internal,
-                                &name,
+                                top.owner_internal.as_deref().unwrap_or(&self.compiler.main_internal),
+                                &top.name,
                                 &top.info.desc,
                             );
                             self.cb.emit_op_u16(op::GETSTATIC, fr);
@@ -7478,18 +8523,260 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
         }
     }
 
+    fn emit_container_membership(&mut self, rt: &TypeInfo, rslot: u16, lt: &TypeInfo, lslot: u16) {
+        let progression_element = JvmCompiler::progression_element(rt);
+        let range_endpoint = rt.internal_class.as_deref().and_then(|name| {
+            if name.ends_with("K3FloatingRange") {
+                Some(JvmType::Double)
+            } else if name.ends_with("K3ComparableRange") {
+                Some(JvmType::Ref)
+            } else if progression_element.is_some() {
+                Some(JvmType::Long)
+            } else {
+                None
+            }
+        });
+        if let Some(endpoint) = range_endpoint {
+            self.cb.emit_load(lt.jvm, lslot);
+            let null_branch = self.emit_membership_null_check(lt);
+            let ty = Self::elem_type_info(endpoint);
+            if lt.jvm == JvmType::Ref
+                && (progression_element == Some(JvmType::Char) || lt.nullable_prim == Some(JvmType::Char))
+            {
+                let char_type = Self::elem_type_info(JvmType::Char);
+                self.coerce_to(lt, &char_type);
+                self.coerce_to(&char_type, &ty);
+            } else {
+                self.coerce_to(lt, &ty);
+            }
+            let vslot = self.alloc_temp(ty.clone());
+            self.cb.emit_store(endpoint, vslot);
+            self.cb.emit_load(JvmType::Ref, rslot);
+            self.cb.emit_load(endpoint, vslot);
+            let owner = rt.internal_class.as_deref().unwrap();
+            let m = self.cf.cp.add_methodref(owner, "contains", &format!("({})Z", ty.desc));
+            self.cb.emit_op_u16(op::INVOKEVIRTUAL, m);
+            self.emit_membership_null_result(null_branch, false);
+        } else if rt.desc == "Ljava/lang/String;" {
+            self.cb.emit_load(JvmType::Ref, rslot);
+            self.cb.emit_load(lt.jvm, lslot);
+            if matches!(lt.internal_class.as_deref(), Some("java/lang/String" | "java/lang/CharSequence")) {
+                let m = self.cf.cp.add_methodref(
+                    "java/lang/String",
+                    "contains",
+                    "(Ljava/lang/CharSequence;)Z",
+                );
+                self.cb.emit_op_u16(op::INVOKEVIRTUAL, m);
+            } else {
+                self.coerce_to(lt, &TypeInfo::primitive(JvmType::Int, "I"));
+                let m = self.cf.cp.add_methodref("java/lang/String", "indexOf", "(I)I");
+                self.cb.emit_op_u16(op::INVOKEVIRTUAL, m);
+                let f = self.cb.emit_branch(op::IFLT);
+                self.cb.emit_u8(op::ICONST_1);
+                let e = self.cb.emit_branch(op::GOTO);
+                self.cb.patch_branch(f);
+                self.cb.emit_u8(op::ICONST_0);
+                self.cb.patch_branch(e);
+            }
+        } else if let Some(elem_jvm) = rt.array_elem {
+            // Linear scan over array
+            let aslot = rslot;
+            let islot = self.alloc_temp(TypeInfo::primitive(JvmType::Int, "I"));
+            self.cb.emit_u8(op::ICONST_0);
+            self.cb.emit_store(JvmType::Int, islot);
+            let top = self.cb.pc();
+            self.cb.emit_load(JvmType::Int, islot);
+            self.cb.emit_load(JvmType::Ref, aslot);
+            self.cb.emit_u8(op::ARRAYLENGTH);
+            let not_found = self.cb.emit_branch(op::IF_ICMPGE);
+            self.cb.emit_load(JvmType::Ref, aslot);
+            self.cb.emit_load(JvmType::Int, islot);
+            let et = self.emit_array_load(elem_jvm);
+            let found_br = if et.jvm == JvmType::Ref {
+                self.cb.emit_load(lt.jvm, lslot);
+                let _ = self.emit_box(lt);
+                let m = self.cf.cp.add_methodref(
+                    "java/util/Objects",
+                    "equals",
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+                );
+                self.cb.emit_op_u16(op::INVOKESTATIC, m);
+                self.cb.emit_branch(op::IFNE)
+            } else {
+                self.cb.emit_load(lt.jvm, lslot);
+                self.coerce_to(lt, &et);
+                match et.jvm {
+                    JvmType::Long => {
+                        self.cb.emit_u8(op::LCMP);
+                        self.cb.emit_branch(op::IFEQ)
+                    }
+                    JvmType::Float => {
+                        self.cb.emit_u8(op::FCMPL);
+                        self.cb.emit_branch(op::IFEQ)
+                    }
+                    JvmType::Double => {
+                        self.cb.emit_u8(op::DCMPL);
+                        self.cb.emit_branch(op::IFEQ)
+                    }
+                    _ => self.cb.emit_branch(op::IF_ICMPEQ),
+                }
+            };
+            self.cb.emit_iinc_u16(islot, 1);
+            self.cb.emit_branch_to(op::GOTO, top);
+            self.cb.patch_branch(found_br);
+            self.cb.emit_u8(op::ICONST_1);
+            let done = self.cb.emit_branch(op::GOTO);
+            self.cb.patch_branch(not_found);
+            self.cb.emit_u8(op::ICONST_0);
+            self.cb.patch_branch(done);
+        } else if let Some((owner, is_interface, signature)) = rt
+            .internal_class
+            .as_deref()
+            .and_then(|class| self.compiler.find_class_method(class, "contains", 1))
+            .filter(|(_, _, sig)| sig.params.len() == 1)
+        {
+            self.cb.emit_load(JvmType::Ref, rslot);
+            self.cb.emit_load(lt.jvm, lslot);
+            self.coerce_to(lt, &signature.params[0]);
+            if is_interface {
+                let method = self.cf.cp.add_interface_methodref(&owner, &signature.name, &signature.desc);
+                self.cb.emit_invoke_interface(method, 1 + signature.params[0].jvm.slots() as u8);
+            } else {
+                let method = self.cf.cp.add_methodref(&owner, &signature.name, &signature.desc);
+                self.cb.emit_op_u16(op::INVOKEVIRTUAL, method);
+            }
+            self.coerce_to(&signature.ret, &Self::elem_type_info(JvmType::Boolean));
+        } else {
+            self.cb.emit_load(JvmType::Ref, rslot);
+            self.cb.emit_load(lt.jvm, lslot);
+            let _ = self.emit_box(lt);
+            let (owner, method) = match rt.internal_class.as_deref() {
+                Some("java/util/Map" | "java/util/HashMap" | "java/util/LinkedHashMap") =>
+                    ("java/util/Map", "containsKey"),
+                _ => ("java/util/Collection", "contains"),
+            };
+            let m = self.cf.cp.add_interface_methodref(owner, method, "(Ljava/lang/Object;)Z");
+            self.cb.emit_invoke_interface(m, 2);
+        }
+    }
+
+    fn emit_progression_value(
+        &mut self,
+        element: JvmType,
+        first: (&TypeInfo, u16),
+        last: (&TypeInfo, u16),
+        inclusive: bool,
+        descending: bool,
+    ) -> TypeInfo {
+        self.compiler.require_progression(element);
+        let range = self.compiler.progression_type(element);
+        let class = range.internal_class.as_deref().unwrap();
+        let value = Self::elem_type_info(element);
+        if inclusive {
+            let class_index = self.cf.cp.add_class(class);
+            self.cb.emit_op_u16(op::NEW, class_index);
+            self.cb.emit_u8(op::DUP);
+        }
+        for (source, slot) in [first, last] {
+            self.cb.emit_load(source.jvm, slot);
+            self.coerce_to(source, &value);
+        }
+        if inclusive {
+            let step = if element == JvmType::Long {
+                self.cb.emit_u8(op::LCONST_1);
+                if descending {
+                    self.cb.emit_u8(op::LNEG);
+                }
+                "J"
+            } else {
+                self.cb.emit_u8(if descending { op::ICONST_M1 } else { op::ICONST_1 });
+                "I"
+            };
+            let init = self.cf.cp.add_methodref(class, "<init>", &format!("({0}{0}{step})V", value.desc));
+            self.cb.emit_op_u16(op::INVOKESPECIAL, init);
+        } else {
+            let factory = self.cf.cp.add_methodref(class, "until", &format!("({0}{0}){1}", value.desc, range.desc));
+            self.cb.emit_op_u16(op::INVOKESTATIC, factory);
+        }
+        range
+    }
+
+    fn emit_progression_call(
+        &mut self,
+        receiver: &TypeInfo,
+        bound: ExprId,
+        descending: bool,
+    ) -> Result<TypeInfo, CodegenError> {
+        let first = self.alloc_temp(receiver.clone());
+        self.cb.emit_store(receiver.jvm, first);
+        let right = self.emit_expr(bound)?;
+        if right.is_never {
+            return Ok(right);
+        }
+        let last = self.alloc_temp(right.clone());
+        self.cb.emit_store(right.jvm, last);
+        let element = JvmCompiler::progression_kind(receiver.jvm, right.jvm);
+        Ok(self.emit_progression_value(element, (receiver, first), (&right, last), descending, descending))
+    }
+
+    fn emit_progression_step(
+        &mut self,
+        receiver: &TypeInfo,
+        value: ExprId,
+    ) -> Result<TypeInfo, CodegenError> {
+        let class = receiver.internal_class.as_deref().unwrap();
+        let step = Self::elem_type_info(if JvmCompiler::progression_element(receiver) == Some(JvmType::Long) {
+            JvmType::Long
+        } else {
+            JvmType::Int
+        });
+        let slot = self.alloc_temp(receiver.clone());
+        self.cb.emit_store(JvmType::Ref, slot);
+        let argument = self.emit_expr(value)?;
+        if argument.is_never {
+            return Ok(argument);
+        }
+        self.coerce_to(&argument, &step);
+        let arg_slot = self.alloc_temp(step.clone());
+        self.cb.emit_store(step.jvm, arg_slot);
+        self.cb.emit_load(JvmType::Ref, slot);
+        self.cb.emit_load(step.jvm, arg_slot);
+        let method = self.cf.cp.add_methodref(class, "step", &format!("({}){}", step.desc, receiver.desc));
+        self.cb.emit_op_u16(op::INVOKEVIRTUAL, method);
+        Ok(receiver.clone())
+    }
+
+    fn emit_membership_null_check(&mut self, candidate: &TypeInfo) -> Option<usize> {
+        if candidate.jvm != JvmType::Ref {
+            return None;
+        }
+        self.cb.emit_u8(op::DUP);
+        Some(self.cb.emit_branch(op::IFNULL))
+    }
+
+    fn emit_membership_null_result(&mut self, null_branch: Option<usize>, negated: bool) {
+        if let Some(branch) = null_branch {
+            let end = self.cb.emit_branch(op::GOTO);
+            self.cb.patch_branch(branch);
+            self.cb.emit_u8(op::POP);
+            self.cb.emit_u8(if negated { op::ICONST_1 } else { op::ICONST_0 });
+            self.cb.patch_branch(end);
+        }
+    }
+
     fn emit_binary(
         &mut self,
         left: ExprId,
         b_op: BinaryOp,
         right: ExprId,
+        tail_position: bool,
     ) -> Result<TypeInfo, CodegenError> {
         // Short-circuit `&&`, `||`, Elvis `?:`
         if b_op == BinaryOp::And {
             let lt = self.emit_expr(left)?;
             self.coerce_to(&lt, &TypeInfo::primitive(JvmType::Boolean, "Z"));
             let false_br = self.cb.emit_branch(op::IFEQ);
-            let rt = self.emit_expr(right)?;
+            let rt = self.emit_expr_in_position(right, true, tail_position)?;
             if rt.is_never {
                 self.cb.patch_branch(false_br);
                 self.cb.emit_u8(op::ICONST_0);
@@ -7506,7 +8793,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             let lt = self.emit_expr(left)?;
             self.coerce_to(&lt, &TypeInfo::primitive(JvmType::Boolean, "Z"));
             let true_br = self.cb.emit_branch(op::IFNE);
-            let rt = self.emit_expr(right)?;
+            let rt = self.emit_expr_in_position(right, true, tail_position)?;
             if rt.is_never {
                 self.cb.patch_branch(true_br);
                 self.cb.emit_u8(op::ICONST_1);
@@ -7530,23 +8817,31 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             self.cb.patch_branch(null_br);
             self.cb.emit_u8(op::POP);
             let rhs_terminates = Self::expr_always_terminates(self.compiler.file, right);
-            let rt_ti = if rhs_terminates {
-                let _ = self.emit_expr(right)?;
+            let rt = self.emit_expr_in_position(right, true, tail_position)?;
+            let rt_ti = if rhs_terminates || rt.is_never {
                 TypeInfo::never()
             } else {
-                let rt = self.emit_expr(right)?;
-                if !rt.is_never {
-                    let _ = self.emit_box(&rt);
-                    self.cb.emit_store(JvmType::Ref, tmp_slot);
-                }
+                let _ = self.emit_box(&rt);
+                self.cb.emit_store(JvmType::Ref, tmp_slot);
                 rt
             };
             self.cb.patch_branch(end_br);
             self.cb.emit_load(JvmType::Ref, tmp_slot);
             if let Some(prim) = lt.nullable_prim {
-                let pti = Self::elem_type_info(prim);
-                self.coerce_to(&TypeInfo::reference("java/lang/Object"), &pti);
-                return Ok(pti);
+                if rt_ti.is_never || rt_ti.jvm == prim {
+                    let result = Self::elem_type_info(prim);
+                    self.coerce_to(&TypeInfo::reference("java/lang/Object"), &result);
+                    return Ok(result);
+                }
+                if rt_ti.nullable_prim == Some(prim)
+                    || matches!(self.compiler.file.expr(self.unwrap_parens(right)), Expr::NullLit { .. })
+                {
+                    let class = Self::boxed_internal_name(&lt);
+                    let index = self.cf.cp.add_class(&class);
+                    self.cb.emit_op_u16(op::CHECKCAST, index);
+                    return Ok(lt);
+                }
+                return Ok(TypeInfo::reference("java/lang/Object"));
             }
             if !rt_ti.is_never && rt_ti.is_primitive() {
                 self.coerce_to(&TypeInfo::reference("java/lang/Object"), &rt_ti);
@@ -7560,53 +8855,66 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             return Ok(TypeInfo::reference("java/lang/Object"));
         }
 
-        // Range value expressions: `a..b` or `a..<b` -> construct `K3IntRange(a, b, 1)`!
         if matches!(b_op, BinaryOp::RangeTo | BinaryOp::RangeUntil) {
-            self.compiler.needs_int_range_cls = true;
-            let cls_name = format!("{}K3IntRange", self.compiler.pkg_prefix);
-            let cidx = self.cf.cp.add_class(&cls_name);
-            let init = self.cf.cp.add_methodref(&cls_name, "<init>", "(III)V");
-            self.cb.emit_op_u16(op::NEW, cidx);
-            self.cb.emit_u8(op::DUP);
             let lt = self.emit_expr(left)?;
-            self.coerce_to(&lt, &TypeInfo::primitive(JvmType::Int, "I"));
-            let rt = self.emit_expr(right)?;
-            self.coerce_to(&rt, &TypeInfo::primitive(JvmType::Int, "I"));
-            if b_op == BinaryOp::RangeUntil {
-                self.cb.emit_u8(op::ICONST_1);
-                self.cb.emit_u8(op::ISUB);
+            if lt.is_never {
+                return Ok(lt);
             }
-            self.cb.emit_u8(op::ICONST_1);
+            let lslot = self.alloc_temp(lt.clone());
+            self.cb.emit_store(lt.jvm, lslot);
+            let rt = self.emit_expr(right)?;
+            if rt.is_never {
+                return Ok(rt);
+            }
+            let rslot = self.alloc_temp(rt.clone());
+            self.cb.emit_store(rt.jvm, rslot);
+            let range = self.compiler.range_value_type(&lt, &rt);
+            if let Some(element) = JvmCompiler::progression_element(&range) {
+                return Ok(self.emit_progression_value(
+                    element, (&lt, lslot), (&rt, rslot), b_op == BinaryOp::RangeTo, false,
+                ));
+            }
+            let owner = range.internal_class.as_deref().unwrap();
+            let endpoint = if owner.ends_with("K3FloatingRange") {
+                self.compiler.needs_floating_range_cls = true;
+                JvmType::Double
+            } else {
+                self.compiler.needs_comparable_range_cls = true;
+                JvmType::Ref
+            };
+            let ty = Self::elem_type_info(endpoint);
+            let class = self.cf.cp.add_class(owner);
+            self.cb.emit_op_u16(op::NEW, class);
+            self.cb.emit_u8(op::DUP);
+            self.cb.emit_load(lt.jvm, lslot);
+            self.coerce_to(&lt, &ty);
+            self.cb.emit_load(rt.jvm, rslot);
+            self.coerce_to(&rt, &ty);
+            self.cb.emit_u8(if b_op == BinaryOp::RangeTo { op::ICONST_1 } else { op::ICONST_0 });
+            let init = self.cf.cp.add_methodref(owner, "<init>", &format!("({0}{0}Z)V", ty.desc));
             self.cb.emit_op_u16(op::INVOKESPECIAL, init);
-            return Ok(TypeInfo::reference(&cls_name));
+            return Ok(range);
         }
 
         // `x in y` / `x !in y`
         if matches!(b_op, BinaryOp::In | BinaryOp::NotIn) {
             let negated = b_op == BinaryOp::NotIn;
             let r_unwrapped = self.unwrap_parens(right);
-            // Fast path for inline `x in a..b` / `x in a..<b` / `x in a until b` / `x in a downTo b`
+            // Membership evaluates the receiver before the argument. Both range endpoints
+            // must be evaluated even if the lower comparison alone decides the result.
             let inline_range = match *self.compiler.file.expr(r_unwrapped) {
-                Expr::Binary {
-                    left: lo,
-                    op: BinaryOp::RangeTo,
-                    right: hi,
-                    ..
-                } => Some((lo, hi, true, false)),
-                Expr::Binary {
-                    left: lo,
-                    op: BinaryOp::RangeUntil,
-                    right: hi,
-                    ..
-                } => Some((lo, hi, false, false)),
+                Expr::Binary { left, op: BinaryOp::RangeTo, right, .. } =>
+                    Some((left, right, true, false)),
+                Expr::Binary { left, op: BinaryOp::RangeUntil, right, .. } =>
+                    Some((left, right, false, false)),
                 Expr::Call { callee, args, .. } if args.len == 1 => {
-                    if let Expr::MemberAccess {
-                        receiver, member, ..
-                    } = *self.compiler.file.expr(callee)
+                    if let Expr::MemberAccess { receiver, member, .. } =
+                        *self.compiler.file.expr(callee)
                     {
+                        let bound = self.compiler.file.args(args)[0].value;
                         match self.compiler.file.str(member.name) {
-                            "until" => Some((receiver, self.compiler.file.args(args)[0].value, false, false)),
-                            "downTo" => Some((self.compiler.file.args(args)[0].value, receiver, true, false)),
+                            "until" => Some((receiver, bound, false, false)),
+                            "downTo" => Some((receiver, bound, true, true)),
                             _ => None,
                         }
                     } else {
@@ -7615,147 +8923,103 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 }
                 _ => None,
             };
-            if let Some((lo_e, hi_e, inclusive, _)) = inline_range {
-                let lt = self.emit_expr(left)?;
-                let lo_g = self.guess_expr_type(lo_e);
-                let hi_g = self.guess_expr_type(hi_e);
-                let is_long = lt.jvm == JvmType::Long || lo_g.jvm == JvmType::Long || hi_g.jvm == JvmType::Long;
-                if is_long {
-                    self.coerce_to(&lt, &TypeInfo::primitive(JvmType::Long, "J"));
-                    let vslot = self.alloc_temp(TypeInfo::primitive(JvmType::Long, "J"));
-                    self.cb.emit_store(JvmType::Long, vslot);
-                    self.cb.emit_load(JvmType::Long, vslot);
-                    let lot = self.emit_expr(lo_e)?;
-                    self.coerce_to(&lot, &TypeInfo::primitive(JvmType::Long, "J"));
-                    self.cb.emit_u8(op::LCMP);
-                    let f1 = self.cb.emit_branch(op::IFLT);
-                    self.cb.emit_load(JvmType::Long, vslot);
-                    let hit = self.emit_expr(hi_e)?;
-                    self.coerce_to(&hit, &TypeInfo::primitive(JvmType::Long, "J"));
-                    self.cb.emit_u8(op::LCMP);
-                    let f2 = self.cb.emit_branch(if inclusive { op::IFGT } else { op::IFGE });
-                    self.cb.emit_u8(if negated { op::ICONST_0 } else { op::ICONST_1 });
-                    let end = self.cb.emit_branch(op::GOTO);
-                    self.cb.patch_branch(f1);
-                    self.cb.patch_branch(f2);
-                    self.cb.emit_u8(if negated { op::ICONST_1 } else { op::ICONST_0 });
-                    self.cb.patch_branch(end);
-                    return Ok(TypeInfo::primitive(JvmType::Boolean, "Z"));
-                } else {
-                    self.coerce_to(&lt, &TypeInfo::primitive(JvmType::Int, "I"));
-                    let vslot = self.alloc_temp(TypeInfo::primitive(JvmType::Int, "I"));
-                    self.cb.emit_store(JvmType::Int, vslot);
-                    self.cb.emit_load(JvmType::Int, vslot);
-                    let lot = self.emit_expr(lo_e)?;
-                    self.coerce_to(&lot, &TypeInfo::primitive(JvmType::Int, "I"));
-                    let f1 = self.cb.emit_branch(op::IF_ICMPLT);
-                    self.cb.emit_load(JvmType::Int, vslot);
-                    let hit = self.emit_expr(hi_e)?;
-                    self.coerce_to(&hit, &TypeInfo::primitive(JvmType::Int, "I"));
-                    let f2 = self.cb.emit_branch(if inclusive { op::IF_ICMPGT } else { op::IF_ICMPGE });
-                    self.cb.emit_u8(if negated { op::ICONST_0 } else { op::ICONST_1 });
-                    let end = self.cb.emit_branch(op::GOTO);
-                    self.cb.patch_branch(f1);
-                    self.cb.patch_branch(f2);
-                    self.cb.emit_u8(if negated { op::ICONST_1 } else { op::ICONST_0 });
-                    self.cb.patch_branch(end);
-                    return Ok(TypeInfo::primitive(JvmType::Boolean, "Z"));
+            let comparable_or_floating = inline_range.is_some_and(|(first, last, _, _)| {
+                let first_hint = self.guess_expr_type(first);
+                let last_hint = self.guess_expr_type(last);
+                JvmCompiler::progression_element(&self.compiler.range_value_type(&first_hint, &last_hint)).is_none()
+            });
+            if let Some((first, last, inclusive, descending)) = inline_range.filter(|_| !comparable_or_floating) {
+                let first_hint = self.guess_expr_type(first);
+                let last_hint = self.guess_expr_type(last);
+                let candidate_hint = self.guess_expr_type(left);
+                let candidate_jvm = candidate_hint.nullable_prim.unwrap_or(candidate_hint.jvm);
+                let compare_jvm = [JvmType::Double, JvmType::Float, JvmType::Long]
+                    .into_iter()
+                    .find(|&jvm| [first_hint.jvm, last_hint.jvm, candidate_jvm].contains(&jvm))
+                    .unwrap_or(JvmType::Int);
+                let compare_type = Self::elem_type_info(compare_jvm);
+                let first_type = self.emit_expr(first)?;
+                if first_type.is_never {
+                    return Ok(first_type);
                 }
+                self.coerce_to(&first_type, &compare_type);
+                let first_slot = self.alloc_temp(compare_type.clone());
+                self.cb.emit_store(compare_jvm, first_slot);
+                let last_type = self.emit_expr(last)?;
+                if last_type.is_never {
+                    return Ok(last_type);
+                }
+                self.coerce_to(&last_type, &compare_type);
+                let last_slot = self.alloc_temp(compare_type.clone());
+                self.cb.emit_store(compare_jvm, last_slot);
+                let candidate_type = self.emit_expr(left)?;
+                if candidate_type.is_never {
+                    return Ok(candidate_type);
+                }
+                let null_branch = self.emit_membership_null_check(&candidate_type);
+                if candidate_type.jvm == JvmType::Ref
+                    && (candidate_type.nullable_prim == Some(JvmType::Char)
+                        || [first_type.jvm, last_type.jvm].contains(&JvmType::Char))
+                {
+                    let char_type = Self::elem_type_info(JvmType::Char);
+                    self.coerce_to(&candidate_type, &char_type);
+                    self.coerce_to(&char_type, &compare_type);
+                } else {
+                    self.coerce_to(&candidate_type, &compare_type);
+                }
+                let candidate_slot = self.alloc_temp(compare_type);
+                self.cb.emit_store(compare_jvm, candidate_slot);
+                let (lower, upper) = if descending {
+                    (last_slot, first_slot)
+                } else {
+                    (first_slot, last_slot)
+                };
+                let mut absent = Vec::new();
+                for (bound, lower_bound) in [(lower, true), (upper, false)] {
+                    self.cb.emit_load(compare_jvm, candidate_slot);
+                    self.cb.emit_load(compare_jvm, bound);
+                    let failed = match (compare_jvm, lower_bound, inclusive) {
+                        (JvmType::Int, true, _) => op::IF_ICMPLT,
+                        (JvmType::Int, false, true) => op::IF_ICMPGT,
+                        (JvmType::Int, false, false) => op::IF_ICMPGE,
+                        (jvm, _, _) => {
+                            self.cb.emit_u8(match (jvm, lower_bound) {
+                                (JvmType::Float, true) => op::FCMPL,
+                                (JvmType::Float, false) => op::FCMPG,
+                                (JvmType::Double, true) => op::DCMPL,
+                                (JvmType::Double, false) => op::DCMPG,
+                                _ => op::LCMP,
+                            });
+                            if lower_bound { op::IFLT }
+                            else if inclusive { op::IFGT }
+                            else { op::IFGE }
+                        }
+                    };
+                    absent.push(self.cb.emit_branch(failed));
+                }
+                self.cb.emit_u8(if negated { op::ICONST_0 } else { op::ICONST_1 });
+                let end = self.cb.emit_branch(op::GOTO);
+                for branch in absent {
+                    self.cb.patch_branch(branch);
+                }
+                self.cb.emit_u8(if negated { op::ICONST_1 } else { op::ICONST_0 });
+                self.cb.patch_branch(end);
+                self.emit_membership_null_result(null_branch, negated);
+                return Ok(Self::elem_type_info(JvmType::Boolean));
             }
-            // General `x in container` (K3IntRange / Collection / String / Array)
+            let rt = self.emit_expr(right)?;
+            if rt.is_never {
+                return Ok(rt);
+            }
+            let rslot = self.alloc_temp(rt.clone());
+            self.cb.emit_store(rt.jvm, rslot);
             let lt = self.emit_expr(left)?;
+            if lt.is_never {
+                return Ok(lt);
+            }
             let lslot = self.alloc_temp(lt.clone());
             self.cb.emit_store(lt.jvm, lslot);
-            let rt = self.emit_expr(right)?;
-            if rt.internal_class.as_deref().is_some_and(|c| c.ends_with("K3IntRange")) {
-                let cname = rt.internal_class.clone().unwrap();
-                self.cb.emit_load(lt.jvm, lslot);
-                self.coerce_to(&lt, &TypeInfo::primitive(JvmType::Int, "I"));
-                let m = self.cf.cp.add_methodref(&cname, "contains", "(I)Z");
-                self.cb.emit_op_u16(op::INVOKEVIRTUAL, m);
-            } else if rt.desc == "Ljava/lang/String;" {
-                self.cb.emit_load(lt.jvm, lslot);
-                if lt.desc == "Ljava/lang/String;" {
-                    let m = self.cf.cp.add_methodref(
-                        "java/lang/String",
-                        "contains",
-                        "(Ljava/lang/CharSequence;)Z",
-                    );
-                    self.cb.emit_op_u16(op::INVOKEVIRTUAL, m);
-                } else {
-                    self.coerce_to(&lt, &TypeInfo::primitive(JvmType::Int, "I"));
-                    let m = self.cf.cp.add_methodref("java/lang/String", "indexOf", "(I)I");
-                    self.cb.emit_op_u16(op::INVOKEVIRTUAL, m);
-                    let f = self.cb.emit_branch(op::IFLT);
-                    self.cb.emit_u8(op::ICONST_1);
-                    let e = self.cb.emit_branch(op::GOTO);
-                    self.cb.patch_branch(f);
-                    self.cb.emit_u8(op::ICONST_0);
-                    self.cb.patch_branch(e);
-                }
-            } else if let Some(elem_jvm) = rt.array_elem {
-                // Linear scan over array
-                let aslot = self.alloc_temp(rt);
-                self.cb.emit_store(JvmType::Ref, aslot);
-                let islot = self.alloc_temp(TypeInfo::primitive(JvmType::Int, "I"));
-                self.cb.emit_u8(op::ICONST_0);
-                self.cb.emit_store(JvmType::Int, islot);
-                let top = self.cb.pc();
-                self.cb.emit_load(JvmType::Int, islot);
-                self.cb.emit_load(JvmType::Ref, aslot);
-                self.cb.emit_u8(op::ARRAYLENGTH);
-                let not_found = self.cb.emit_branch(op::IF_ICMPGE);
-                self.cb.emit_load(JvmType::Ref, aslot);
-                self.cb.emit_load(JvmType::Int, islot);
-                let et = self.emit_array_load(elem_jvm);
-                let found_br = if et.jvm == JvmType::Ref {
-                    self.cb.emit_load(lt.jvm, lslot);
-                    let _ = self.emit_box(&lt);
-                    let m = self.cf.cp.add_methodref(
-                        "java/util/Objects",
-                        "equals",
-                        "(Ljava/lang/Object;Ljava/lang/Object;)Z",
-                    );
-                    self.cb.emit_op_u16(op::INVOKESTATIC, m);
-                    self.cb.emit_branch(op::IFNE)
-                } else {
-                    self.cb.emit_load(lt.jvm, lslot);
-                    self.coerce_to(&lt, &et);
-                    match et.jvm {
-                        JvmType::Long => {
-                            self.cb.emit_u8(op::LCMP);
-                            self.cb.emit_branch(op::IFEQ)
-                        }
-                        JvmType::Float => {
-                            self.cb.emit_u8(op::FCMPL);
-                            self.cb.emit_branch(op::IFEQ)
-                        }
-                        JvmType::Double => {
-                            self.cb.emit_u8(op::DCMPL);
-                            self.cb.emit_branch(op::IFEQ)
-                        }
-                        _ => self.cb.emit_branch(op::IF_ICMPEQ),
-                    }
-                };
-                self.cb.emit_iinc_u16(islot, 1);
-                self.cb.emit_branch_to(op::GOTO, top);
-                self.cb.patch_branch(found_br);
-                self.cb.emit_u8(op::ICONST_1);
-                let done = self.cb.emit_branch(op::GOTO);
-                self.cb.patch_branch(not_found);
-                self.cb.emit_u8(op::ICONST_0);
-                self.cb.patch_branch(done);
-            } else {
-                // Collection.contains(Object)
-                self.cb.emit_load(lt.jvm, lslot);
-                let _ = self.emit_box(&lt);
-                let m = self.cf.cp.add_interface_methodref(
-                    "java/util/Collection",
-                    "contains",
-                    "(Ljava/lang/Object;)Z",
-                );
-                self.cb.emit_invoke_interface(m, 2);
-            }
+            self.emit_container_membership(&rt, rslot, &lt, lslot);
             if negated {
                 self.cb.emit_u8(op::ICONST_1);
                 self.cb.emit_u8(op::IXOR);
@@ -7829,7 +9093,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 | BinaryOp::LtEq
                 | BinaryOp::GtEq
         ) {
-            if (lt.jvm == JvmType::Ref || rt.jvm == JvmType::Ref)
+            if ([lt.jvm, rt.jvm].iter().any(|jvm| matches!(jvm, JvmType::Ref | JvmType::Void)))
                 && matches!(
                     b_op,
                     BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::RefEq | BinaryOp::RefNotEq
@@ -7839,7 +9103,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 let left_is_null = matches!(*self.compiler.file.expr(left), Expr::NullLit { .. });
                 if right_is_null {
                     self.cb.emit_u8(op::POP); // pop null literal
-                    if lt.is_primitive() {
+                    if lt.jvm != JvmType::Ref {
                         self.emit_pop(&lt);
                         self.cb.emit_u8(if matches!(b_op, BinaryOp::Eq | BinaryOp::RefEq) {
                             op::ICONST_0
@@ -7860,7 +9124,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                     self.cb.patch_branch(end);
                     return Ok(TypeInfo::primitive(JvmType::Boolean, "Z"));
                 } else if left_is_null {
-                    if rt.is_primitive() {
+                    if rt.jvm != JvmType::Ref {
                         self.emit_pop(&rt);
                         self.cb.emit_u8(op::POP);
                         self.cb.emit_u8(if matches!(b_op, BinaryOp::Eq | BinaryOp::RefEq) {
@@ -8100,6 +9364,30 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
         Ok(res_ti)
     }
 
+    fn emit_property_receiver(&mut self, got: &TypeInfo, want: &TypeInfo) {
+        if got.jvm == JvmType::Ref && want.jvm == JvmType::Ref && got.desc != want.desc
+            && want.desc != "Ljava/lang/Object;"
+        {
+            let index = self.cf.cp.add_class(want.internal_class.as_deref().unwrap_or(&want.desc));
+            self.cb.emit_op_u16(op::CHECKCAST, index);
+        } else {
+            self.coerce_to(got, want);
+        }
+    }
+
+    fn emit_static_property_read(&mut self, property: &FieldSig) {
+        let owner = property.owner_internal.as_deref().unwrap_or(&self.compiler.main_internal);
+        if property.has_getter {
+            let params: Vec<_> = property.extension_receiver.iter().cloned().collect();
+            let desc = JvmCompiler::build_desc(&params, &property.info);
+            let method = self.cf.cp.add_methodref(owner, &format!("get${}", property.name), &desc);
+            self.cb.emit_op_u16(op::INVOKESTATIC, method);
+        } else {
+            let field = self.cf.cp.add_fieldref(owner, &property.name, &property.info.desc);
+            self.cb.emit_op_u16(op::GETSTATIC, field);
+        }
+    }
+
     fn emit_member_access(
         &mut self,
         receiver: ExprId,
@@ -8107,6 +9395,19 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
         is_safe: bool,
     ) -> Result<TypeInfo, CodegenError> {
         let mname = self.compiler.file.str(member.name).to_string();
+        if !is_safe {
+            if let Some((_, property)) = self.compiler.java_static_member(receiver, &mname, self.locals, &self.compiler.java_static_fields) {
+                let property = property.clone();
+                self.emit_static_property_read(&property);
+                return Ok(property.info);
+            }
+            if let Some(qualified) = self.compiler.namespace_member(receiver, &mname, self.locals) {
+                if let Some(property) = self.compiler.qualified_properties.get(&qualified).cloned() {
+                    self.emit_static_property_read(&property);
+                    return Ok(property.info);
+                }
+            }
+        }
         // Static / companion / enum / primitive constant qualifiers (`Int.MAX_VALUE`, `Season.SPRING`, `Foo.Companion`, `Locale.US`, `Double.NaN`)
         if let Expr::Ident(id) = *self.compiler.file.expr(receiver) {
             let rname = self.compiler.file.str(id.name);
@@ -8356,6 +9657,9 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 } else if recv_info.desc == "Ljava/lang/String;" {
                     let m = self.cf.cp.add_methodref("java/lang/String", "length", "()I");
                     self.cb.emit_op_u16(op::INVOKEVIRTUAL, m);
+                } else if matches!(recv_info.internal_class.as_deref(), Some("java/lang/CharSequence" | "java/lang/StringBuilder")) {
+                    let length = self.cf.cp.add_interface_methodref("java/lang/CharSequence", "length", "()I");
+                    self.cb.emit_invoke_interface(length, 1);
                 } else {
                     let m = self
                         .cf
@@ -8397,6 +9701,21 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 self.cb.emit_op_u16(op::INVOKEVIRTUAL, m);
                 TypeInfo::primitive(JvmType::Int, "I")
             }
+            "context" if self.compiler.is_continuation(&recv_info) => {
+                let method = self.cf.cp.add_interface_methodref(coroutines::CONTINUATION,
+                    "getContext", "()Lkotlin/coroutines/CoroutineContext;");
+                self.cb.emit_invoke_interface(method, 1);
+                TypeInfo::reference(coroutines::CONTEXT)
+            }
+            "javaClass" => {
+                let _ = self.emit_box(&recv_info);
+                let method = self.cf.cp.add_methodref("java/lang/Object", "getClass", "()Ljava/lang/Class;");
+                self.cb.emit_op_u16(op::INVOKEVIRTUAL, method);
+                TypeInfo::reference("java/lang/Class")
+            }
+            name if reflection::property(&recv_info, name).is_some() => {
+                self.emit_reflection_property(reflection::property(&recv_info, name).unwrap())
+            }
             "simpleName" if recv_info.desc == "Ljava/lang/Class;" => {
                 let m = self.cf.cp.add_methodref(
                     "java/lang/Class",
@@ -8419,20 +9738,23 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 }
             }
             "first" | "last" | "step" | "start" | "endInclusive"
-                if recv_info
-                    .internal_class
-                    .as_deref()
-                    .is_some_and(|c| c.ends_with("K3IntRange")) =>
+                if JvmCompiler::progression_element(&recv_info).is_some() =>
             {
-                let cname = recv_info.internal_class.clone().unwrap();
-                let fname = match mname.as_str() {
+                let class = recv_info.internal_class.as_deref().unwrap();
+                let name = match mname.as_str() {
                     "start" => "first",
                     "endInclusive" => "last",
                     other => other,
                 };
-                let fr = self.cf.cp.add_fieldref(&cname, fname, "I");
-                self.cb.emit_op_u16(op::GETFIELD, fr);
-                TypeInfo::primitive(JvmType::Int, "I")
+                let element = JvmCompiler::progression_element(&recv_info).unwrap();
+                let field = Self::elem_type_info(if name == "step" && element == JvmType::Char {
+                    JvmType::Int
+                } else {
+                    element
+                });
+                let member = self.cf.cp.add_fieldref(class, name, &field.desc);
+                self.cb.emit_op_u16(op::GETFIELD, member);
+                field
             }
             "keys" | "values" | "entries"
                 if matches!(
@@ -8489,6 +9811,13 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                             self.cb.emit_op_u16(op::GETFIELD, fr);
                         }
                         found = Some(fs.info);
+                    }
+                }
+                if found.is_none() {
+                    if let Some(property) = self.compiler.extension_property(&mname, &recv_info).cloned() {
+                        self.emit_property_receiver(&recv_info, property.extension_receiver.as_ref().unwrap());
+                        self.emit_static_property_read(&property);
+                        found = Some(property.info);
                     }
                 }
                 if found.is_none() && recv_info.desc == "Ljava/lang/Object;" {
@@ -8556,14 +9885,48 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
     fn emit_call(
         &mut self,
         callee: ExprId,
+        type_args: TypeSlice,
         args_slice: ArgSlice,
         trailing_lambda: Option<ExprId>,
+        tail_position: bool,
     ) -> Result<TypeInfo, CodegenError> {
         let args: Vec<ValueArgument> = self.compiler.file.args(args_slice).to_vec();
 
         if let Expr::Ident(id) = *self.compiler.file.expr(callee) {
             let fname = self.compiler.file.str(id.name).to_string();
+            let argument_count = args.len() + usize::from(trailing_lambda.is_some());
+            let declared_function = self.local_fns.contains_key(&fname)
+                || self.compiler.top_fns.get(&fname).is_some_and(|overloads| {
+                    overloads.iter().any(|sig| !sig.has_receiver
+                        && JvmCompiler::accepts_arity(sig, argument_count, 0))
+                })
+                || self.this_internal.as_deref().is_some_and(|owner| {
+                    self.compiler.find_class_method(owner, &fname, argument_count)
+                        .is_some_and(|(_, _, sig)| JvmCompiler::accepts_arity(&sig, argument_count, 0))
+                });
             match fname.as_str() {
+                _ if declared_function => {}
+                "suspendCoroutine" | "suspendCoroutineUninterceptedOrReturn"
+                    if args.len() + usize::from(trailing_lambda.is_some()) == 1 =>
+                {
+                    let callback = trailing_lambda.or_else(|| args.first().map(|arg| arg.value)).unwrap();
+                    if let Some(result) = self.emit_synchronous_suspension(
+                        callback, fname == "suspendCoroutineUninterceptedOrReturn",
+                    )? {
+                        return Ok(result);
+                    }
+                }
+                "Continuation" if args.len() == 1 && trailing_lambda.is_some() => {
+                    return self.emit_callback_continuation(args[0].value, trailing_lambda.unwrap());
+                }
+                "Continuation" if args.len() == 2 && trailing_lambda.is_none() => {
+                    return self.emit_callback_continuation(args[0].value, args[1].value);
+                }
+                "typeOf" if args.is_empty() && type_args.len() == 1 => {
+                    let typ = self.compiler.file.type_ids(type_args)[0];
+                    self.emit_reflected_type(typ, false, 0)?;
+                    return Ok(TypeInfo::reference("kotlin/reflect/KType"));
+                }
                 "println" | "print" => {
                     let ps = self
                         .cf
@@ -8776,10 +10139,30 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         .add_methodref("java/util/ArrayList", "add", "(Ljava/lang/Object;)Z");
                     self.cb.emit_op_u16(op::INVOKESPECIAL, init);
                     if fname != "ArrayList" {
+                        let element = self.compiler.file.type_ids(type_args).first()
+                            .map(|&id| self.compiler.type_ref_info(id))
+                            .and_then(|info| {
+                                let kind = info.nullable_prim.unwrap_or(info.jvm);
+                                matches!(kind, JvmType::Byte | JvmType::Short | JvmType::Long)
+                                    .then(|| Self::elem_type_info(kind))
+                            });
                         for a in &args {
                             self.cb.emit_u8(op::DUP);
                             let ai = self.emit_expr(a.value)?;
-                            let _ = self.emit_box(&ai);
+                            let root = self.unwrap_parens(a.value);
+                            let literal = match *self.compiler.file.expr(root) {
+                                Expr::Unary { op: UnaryOp::Neg | UnaryOp::Pos, operand, .. } =>
+                                    self.unwrap_parens(operand),
+                                _ => root,
+                            };
+                            if let Some(expected) = element.as_ref().filter(|_| ai.jvm == JvmType::Int
+                                && matches!(self.compiler.file.expr(literal), Expr::IntLit { .. }))
+                            {
+                                self.coerce_to(&ai, expected);
+                                let _ = self.emit_box(expected);
+                            } else {
+                                let _ = self.emit_box(&ai);
+                            }
                             self.cb.emit_op_u16(op::INVOKEVIRTUAL, add);
                             self.cb.emit_u8(op::POP);
                         }
@@ -9220,6 +10603,11 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
 
             // Local function call (`fun helper(...)` defined inside enclosing function!)
             if let Some((lsig, captured)) = self.local_fns.get(&fname).cloned() {
+                if tail_position && self.find_local(&fname).is_none()
+                    && self.emit_tail_call(&lsig, &args, trailing_lambda, TailReceiver::Implicit)?
+                {
+                    return Ok(TypeInfo::never());
+                }
                 let user_param_count = lsig.params.len().saturating_sub(captured.len());
                 self.emit_ordered_args(
                     &args,
@@ -9231,7 +10619,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                     0,
                 )?;
                 for (_, cap_lv) in &captured {
-                    self.cb.emit_load(cap_lv.info.jvm, cap_lv.slot);
+                    self.cb.emit_load(cap_lv.storage_jvm(), cap_lv.slot);
                 }
                 let owner = lsig
                     .owner_internal
@@ -9247,7 +10635,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 if let Some(ref ci) = lv.info.internal_class {
                     let total_args = args.len() + usize::from(trailing_lambda.is_some());
                     if let Some((owner, is_if, msig)) = self.compiler.find_class_method(ci, "invoke", total_args) {
-                        self.cb.emit_load(JvmType::Ref, lv.slot);
+                        self.load_local(&lv);
                         self.emit_ordered_args(
                             &args,
                             trailing_lambda,
@@ -9271,7 +10659,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         return Ok(msig.ret);
                     }
                     if ci == "java/util/function/Function" {
-                        self.cb.emit_load(JvmType::Ref, lv.slot);
+                        self.load_local(&lv);
                         if args.len() <= 1 {
                             if let Some(a0) = args.first() {
                                 let ai = self.emit_expr(a0.value)?;
@@ -9303,13 +10691,13 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             if let Some(tp) = self.compiler.top_props.get(&fname).cloned() {
                 if let Some(ref ci) = tp.info.internal_class {
                     let total_args = args.len() + usize::from(trailing_lambda.is_some());
-                    let main_int = self.compiler.main_internal.clone();
+                    let main_int = tp.owner_internal.as_deref().unwrap_or(&self.compiler.main_internal).to_owned();
                     if let Some((owner, is_if, msig)) = self.compiler.find_class_method(ci, "invoke", total_args) {
                         if tp.has_getter {
-                            let gm = self.cf.cp.add_methodref(&main_int, &format!("get${fname}"), &format!("(){}", tp.info.desc));
+                            let gm = self.cf.cp.add_methodref(&main_int, &format!("get${}", tp.name), &format!("(){}", tp.info.desc));
                             self.cb.emit_op_u16(op::INVOKESTATIC, gm);
                         } else {
-                            let fr = self.cf.cp.add_fieldref(&main_int, &fname, &tp.info.desc);
+                            let fr = self.cf.cp.add_fieldref(&main_int, &tp.name, &tp.info.desc);
                             self.cb.emit_op_u16(op::GETSTATIC, fr);
                         }
                         self.emit_ordered_args(
@@ -9336,10 +10724,10 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                     }
                     if ci == "java/util/function/Function" {
                         if tp.has_getter {
-                            let gm = self.cf.cp.add_methodref(&main_int, &format!("get${fname}"), &format!("(){}", tp.info.desc));
+                            let gm = self.cf.cp.add_methodref(&main_int, &format!("get${}", tp.name), &format!("(){}", tp.info.desc));
                             self.cb.emit_op_u16(op::INVOKESTATIC, gm);
                         } else {
-                            let fr = self.cf.cp.add_fieldref(&main_int, &fname, &tp.info.desc);
+                            let fr = self.cf.cp.add_fieldref(&main_int, &tp.name, &tp.info.desc);
                             self.cb.emit_op_u16(op::GETSTATIC, fr);
                         }
                         if args.len() <= 1 {
@@ -9364,7 +10752,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             }
 
             // Constructor call `ClassName(...)` OR SAM interface conversion `FunIFace { ... }`!
-            if let Some(meta) = self.compiler.classes.get(&fname).cloned() {
+            if let Some(meta) = self.compiler.class_for_name(&fname).cloned() {
                 if meta.is_interface {
                     let lam_opt = trailing_lambda.or_else(|| args.first().map(|a| a.value));
                     if let (Some(lam_e), Some(sam)) = (lam_opt, self.compiler.find_sam_method(&meta.internal_name)) {
@@ -9374,9 +10762,6 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                     }
                 }
                 if !meta.is_interface && meta.kind != ClassKind::Object {
-                    let cls = self.cf.cp.add_class(&meta.internal_name);
-                    self.cb.emit_op_u16(op::NEW, cls);
-                    self.cb.emit_u8(op::DUP);
                     // Prefer secondary constructor if it matches exact arg count AND argument types better than primary!
                     let arg_guesses: Vec<TypeInfo> = args.iter().map(|a| self.guess_expr_type(a.value)).collect();
                     let primary_n = meta.ctor_params.len();
@@ -9413,6 +10798,9 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                             })
                             .cloned();
                         if let Some((sdesc, stypes, snames, sdefs)) = sec_match {
+                                                let cls = self.cf.cp.add_class(&meta.internal_name);
+                    self.cb.emit_op_u16(op::NEW, cls);
+                    self.cb.emit_u8(op::DUP);
                             self.emit_ordered_args(&args, trailing_lambda, &stypes, &snames, &sdefs, None, 0)?;
                             let init = self
                                 .cf
@@ -9422,25 +10810,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                             return Ok(TypeInfo::reference(&meta.internal_name));
                         }
                     }
-                    let ptypes: Vec<TypeInfo> =
-                        meta.ctor_params.iter().map(|f| f.info.clone()).collect();
-                    let pnames: Vec<String> =
-                        meta.ctor_params.iter().map(|f| f.name.clone()).collect();
-                    self.emit_ordered_args(
-                        &args,
-                        trailing_lambda,
-                        &ptypes,
-                        &pnames,
-                        &meta.ctor_defaults,
-                        meta.ctor_vararg_idx,
-                        0,
-                    )?;
-                    let init = self
-                        .cf
-                        .cp
-                        .add_methodref(&meta.internal_name, "<init>", &meta.ctor_desc);
-                    self.cb.emit_op_u16(op::INVOKESPECIAL, init);
-                    return Ok(TypeInfo::reference(&meta.internal_name));
+                    return self.emit_primary_constructor(&meta, &args, trailing_lambda);
                 }
             }
 
@@ -9470,8 +10840,17 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 }
                 let total_args = args.len() + usize::from(trailing_lambda.is_some());
                 if let Some((owner, is_if, sig)) =
-                    self.compiler.find_class_method(this_int, &fname, total_args)
+                    self.compiler.find_selected_method(this_int, &fname, |methods| {
+                        JvmCompiler::pick_typed_overload(methods, &args, total_args, false,
+                            |expr| self.guess_expr_type(expr))
+                    })
                 {
+                    if tail_position && self.find_local(&fname).is_none()
+                        && self.compiler.has_unambiguous_method(&owner, &fname)
+                        && self.emit_tail_call(&sig, &args, trailing_lambda, TailReceiver::Implicit)?
+                    {
+                        return Ok(TypeInfo::never());
+                    }
                     self.emit_load_this();
                     self.emit_ordered_args(
                         &args,
@@ -9532,11 +10911,15 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             // Static top-level function call (with overloading, named args, defaults, varargs!)
             if let Some(list) = self.compiler.top_fns.get(&fname).cloned() {
                 let total_args = args.len() + usize::from(trailing_lambda.is_some());
-                if let Some(sig) = JvmCompiler::pick_overload(&list, total_args, false).cloned() {
-                    let recv_off = if sig.has_receiver { 1 } else { 0 };
+                if let Some(sig) = JvmCompiler::pick_typed_overload(&list, &args, total_args, false, |expr| self.guess_expr_type(expr)).cloned() {
+                    if tail_position && list.len() == 1
+                        && self.emit_tail_call(&sig, &args, trailing_lambda, TailReceiver::Implicit)?
+                    {
+                        return Ok(TypeInfo::never());
+                    }
                     if sig.has_receiver {
                         if let Some(lv) = self.find_local("this") {
-                            self.cb.emit_load(lv.info.jvm, lv.slot);
+                            self.load_local(&lv);
                             if let Some(w0) = sig.params.first() {
                                 self.coerce_to(&lv.info, w0);
                             }
@@ -9544,18 +10927,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                             self.emit_default_zero(w0);
                         }
                     }
-                    self.emit_ordered_args(
-                        &args,
-                        trailing_lambda,
-                        &sig.params,
-                        &sig.param_names,
-                        &sig.param_defaults,
-                        sig.vararg_idx,
-                        recv_off,
-                    )?;
-                    let main_int = self.compiler.main_internal.clone();
-                    let m = self.cf.cp.add_methodref(&main_int, &sig.name, &sig.desc);
-                    self.cb.emit_op_u16(op::INVOKESTATIC, m);
+                    self.emit_top_level_invocation(&sig, &args, trailing_lambda, type_args)?;
                     return Ok(sig.ret);
                 }
             }
@@ -9572,10 +10944,67 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             let mname = self.compiler.file.str(member.name).to_string();
             let total_args = args.len() + usize::from(trailing_lambda.is_some());
 
+            if !is_safe {
+                if let Some((class, overloads)) = self.compiler.java_static_member(
+                    receiver, &mname, self.locals, &self.compiler.java_static_methods,
+                ) {
+                    if let Some(signature) = JvmCompiler::pick_typed_overload(overloads, &args, total_args, false, |expr| self.guess_expr_type(expr)).cloned() {
+                        if class.is_interface {
+                            let owner = class.internal_name.clone();
+                            self.emit_ordered_args(&args, trailing_lambda, &signature.params, &signature.param_names,
+                                &signature.param_defaults, signature.vararg_idx, 0)?;
+                            let method = self.cf.cp.add_interface_methodref(&owner, &signature.name, &signature.desc);
+                            self.cb.emit_op_u16(op::INVOKESTATIC, method);
+                        } else {
+                            self.emit_top_level_invocation(&signature, &args, trailing_lambda, type_args)?;
+                        }
+                        return Ok(signature.ret);
+                    }
+                }
+                if let Some(qualified) = self.compiler.namespace_member(receiver, &mname, self.locals) {
+                    let signature = self.compiler.qualified_functions.get(&qualified)
+                        .and_then(|overloads| JvmCompiler::pick_typed_overload(overloads, &args, total_args, false, |expr| self.guess_expr_type(expr)))
+                        .filter(|signature| !signature.has_receiver).cloned();
+                    if let Some(signature) = signature {
+                        self.emit_top_level_invocation(&signature, &args, trailing_lambda, type_args)?;
+                        return Ok(signature.ret);
+                    }
+                    if let Some(class) = self.compiler.qualified_class(&qualified).cloned() {
+                        if !class.is_interface && class.kind != ClassKind::Object {
+                            return self.emit_primary_constructor(&class, &args, trailing_lambda);
+                        }
+                    }
+                }
+            }
+
             // Static / companion / enum / nested-class qualifiers!
             if let Expr::Ident(rid) = *self.compiler.file.expr(receiver) {
                 let rname = self.compiler.file.str(rid.name);
                 match (rname, mname.as_str()) {
+                    ("Class", "forName") if args.len() == 1 && !self.compiler.classes.contains_key("Class") => {
+                        let argument = self.emit_expr(args[0].value)?;
+                        if argument.is_never {
+                            return Ok(argument);
+                        }
+                        self.coerce_to(&argument, &TypeInfo::reference("java/lang/String"));
+                        let load = self.cf.cp.add_methodref("java/lang/Class", "forName", "(Ljava/lang/String;)Ljava/lang/Class;");
+                        self.cb.emit_op_u16(op::INVOKESTATIC, load);
+                        return Ok(TypeInfo::reference("java/lang/Class"));
+                    }
+                    ("Result", "success" | "failure") if args.len() == 1 && !self.compiler.classes.contains_key("Result") => {
+                        let argument = self.emit_expr(args[0].value)?;
+                        if argument.is_never {
+                            return Ok(argument);
+                        }
+                        if mname == "failure" {
+                            self.coerce_to(&argument, &TypeInfo::reference("java/lang/Throwable"));
+                            let factory = self.cf.cp.add_methodref("kotlin/ResultKt", "createFailure", "(Ljava/lang/Throwable;)Ljava/lang/Object;");
+                            self.cb.emit_op_u16(op::INVOKESTATIC, factory);
+                        } else {
+                            let _ = self.emit_box(&argument);
+                        }
+                        return Ok(TypeInfo::reference("java/lang/Object"));
+                    }
                     ("System", "nanoTime") => {
                         let m = self.cf.cp.add_methodref("java/lang/System", "nanoTime", "()J");
                         self.cb.emit_op_u16(op::INVOKESTATIC, m);
@@ -9832,8 +11261,17 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             // FIRST: Check user class methods BEFORE generic Collection/List names like `add`/`get` (fixes all 5 panics!)
             if let Some(ref cls_int) = recv_info.internal_class {
                 if let Some((owner, is_if, msig)) =
-                    self.compiler.find_class_method(cls_int, &mname, total_args)
+                    self.compiler.find_selected_method(cls_int, &mname, |methods| {
+                        JvmCompiler::pick_typed_overload(methods, &args, total_args, false,
+                            |expr| self.guess_expr_type(expr))
+                    })
                 {
+                    if tail_position && !is_safe && self.is_current_dispatch_receiver(receiver)
+                        && self.compiler.has_unambiguous_method(&owner, &mname)
+                        && self.emit_tail_call(&msig, &args, trailing_lambda, TailReceiver::DispatchOnStack)?
+                    {
+                        return Ok(TypeInfo::never());
+                    }
                     // Special handling for data class `copy(...)` with partial/named args: fill omitted fields from receiver!
                     if mname == "copy" {
                         if let Some(cm) = self.compiler.resolve_class_meta(&owner).cloned() {
@@ -9916,30 +11354,21 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         .cloned()
                         .collect();
                     let chosen = if !exact_recv.is_empty() {
-                        JvmCompiler::pick_overload(&exact_recv, total_args, true).cloned()
+                        JvmCompiler::pick_typed_overload(&exact_recv, &args, total_args, true, |expr| self.guess_expr_type(expr)).cloned()
                     } else {
-                        JvmCompiler::pick_overload(&list, total_args, true).cloned()
+                        JvmCompiler::pick_typed_overload(&list, &args, total_args, true, |expr| self.guess_expr_type(expr)).cloned()
                     };
                     if let Some(ext_sig) = chosen {
                         if ext_sig.has_receiver {
                             if let Some(want0) = ext_sig.params.first() {
                                 self.coerce_to(&recv_info, want0);
                             }
-                            self.emit_ordered_args(
-                                &args,
-                                trailing_lambda,
-                                &ext_sig.params,
-                                &ext_sig.param_names,
-                                &ext_sig.param_defaults,
-                                ext_sig.vararg_idx,
-                                1,
-                            )?;
-                            let main_int = self.compiler.main_internal.clone();
-                            let m = self
-                                .cf
-                                .cp
-                                .add_methodref(&main_int, &ext_sig.name, &ext_sig.desc);
-                            self.cb.emit_op_u16(op::INVOKESTATIC, m);
+                            if tail_position && !is_safe && list.len() == 1
+                                && self.emit_tail_call(&ext_sig, &args, trailing_lambda, TailReceiver::ExtensionOnStack)?
+                            {
+                                return Ok(TypeInfo::never());
+                            }
+                            self.emit_top_level_invocation(&ext_sig, &args, trailing_lambda, type_args)?;
                             call_res = Some(ext_sig.ret);
                         }
                     }
@@ -9949,6 +11378,78 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             // THIRD: Built-in Kotlin/JVM methods!
             if call_res.is_none() {
                 call_res = match mname.as_str() {
+                    "createCoroutine" | "startCoroutine"
+                        if args.len() == 1 && recv_info.desc == "Ljava/util/function/Function;" =>
+                    {
+                        Some(self.emit_start_coroutine(&recv_info, &mname, args[0].value)?)
+                    }
+                    "resume" | "resumeWith" | "resumeWithException"
+                        if args.len() == 1 && self.compiler.is_continuation(&recv_info) =>
+                    {
+                        Some(self.emit_resume_continuation(args[0].value, mname == "resumeWithException")?)
+                    }
+                    "getOrThrow" if args.is_empty() && recv_info.desc == "Ljava/lang/Object;" => {
+                        self.cb.emit_u8(op::DUP);
+                        let method = self.cf.cp.add_methodref("kotlin/ResultKt", "throwOnFailure", "(Ljava/lang/Object;)V");
+                        self.cb.emit_op_u16(op::INVOKESTATIC, method);
+                        Some(recv_info.clone())
+                    }
+                    "onFailure" if recv_info.desc == "Ljava/lang/Object;" && args.is_empty()
+                        && trailing_lambda.is_some() =>
+                    {
+                        let result = self.alloc_temp(recv_info.clone());
+                        self.cb.emit_store(JvmType::Ref, result);
+                        self.cb.emit_load(JvmType::Ref, result);
+                        let check = self.cf.cp.add_methodref("kotlin/Result", "exceptionOrNull-impl",
+                            "(Ljava/lang/Object;)Ljava/lang/Throwable;");
+                        self.cb.emit_op_u16(op::INVOKESTATIC, check);
+                        let throwable = TypeInfo::reference("java/lang/Throwable");
+                        let error = self.alloc_temp(throwable.clone());
+                        self.cb.emit_store(JvmType::Ref, error);
+                        self.cb.emit_load(JvmType::Ref, error);
+                        let success = self.cb.emit_branch(op::IFNULL);
+                        let body = self.emit_inline_lambda_with_arg(trailing_lambda.unwrap(), error, throwable)?;
+                        self.emit_pop(&body);
+                        self.cb.patch_branch(success);
+                        self.cb.emit_load(JvmType::Ref, result);
+                        Some(recv_info.clone())
+                    }
+                    "exceptionOrNull" if args.is_empty() && recv_info.desc == "Ljava/lang/Object;" => {
+                        let method = self.cf.cp.add_methodref("kotlin/Result", "exceptionOrNull-impl", "(Ljava/lang/Object;)Ljava/lang/Throwable;");
+                        self.cb.emit_op_u16(op::INVOKESTATIC, method);
+                        Some(TypeInfo::reference("java/lang/Throwable"))
+                    }
+                    "first" | "single" if args.is_empty() && trailing_lambda.is_some()
+                        && matches!(recv_info.internal_class.as_deref(), Some("java/util/Collection" | "java/util/List"))
+                        && reflection::reflected_element(self.compiler.file, receiver).is_some() =>
+                    {
+                        let element = reflection::reflected_element(self.compiler.file, receiver).unwrap();
+                        Some(self.emit_reflection_selection(trailing_lambda.unwrap(), element, mname == "single")?)
+                    }
+                    "call" | "callBy" if reflection::accepts_callable(&recv_info)
+                        && (mname == "call" || args.len() == 1) =>
+                    {
+                        let target = self.cf.cp.add_class("kotlin/reflect/KCallable");
+                        self.cb.emit_op_u16(op::CHECKCAST, target);
+                        let descriptor = if mname == "call" {
+                            self.emit_new_array_with_elems(JvmType::Ref, &args)?;
+                            "([Ljava/lang/Object;)Ljava/lang/Object;"
+                        } else {
+                            let map = self.emit_expr(args[0].value)?;
+                            self.coerce_to(&map, &TypeInfo::reference("java/util/Map"));
+                            "(Ljava/util/Map;)Ljava/lang/Object;"
+                        };
+                        let method = self.cf.cp.add_interface_methodref("kotlin/reflect/KCallable", &mname, descriptor);
+                        self.cb.emit_invoke_interface(method, 2);
+                        Some(TypeInfo::reference("java/lang/Object"))
+                    }
+                    "isInstance" if args.len() == 1 && recv_info.desc == "Lkotlin/reflect/KClass;" => {
+                        let argument = self.emit_expr(args[0].value)?;
+                        let _ = self.emit_box(&argument);
+                        let method = self.cf.cp.add_interface_methodref("kotlin/reflect/KClass", "isInstance", "(Ljava/lang/Object;)Z");
+                        self.cb.emit_invoke_interface(method, 2);
+                        Some(TypeInfo::primitive(JvmType::Boolean, "Z"))
+                    }
                     "and" | "or" | "xor" | "shl" | "shr" | "ushr" if !args.is_empty() => {
                         let r_info = self.emit_expr(args[0].value)?;
                         let is_long = recv_info.jvm == JvmType::Long;
@@ -9975,6 +11476,25 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         };
                         self.cb.emit_u8(op_byte);
                         Some(recv_info.clone())
+                    }
+                    "compareTo" if args.len() == 1 && recv_info.is_primitive() => {
+                        let rhs_hint = self.guess_expr_type(args[0].value);
+                        let (kind, owner) = if [recv_info.jvm, rhs_hint.jvm].contains(&JvmType::Double) {
+                            (JvmType::Double, "java/lang/Double")
+                        } else if [recv_info.jvm, rhs_hint.jvm].contains(&JvmType::Float) {
+                            (JvmType::Float, "java/lang/Float")
+                        } else if [recv_info.jvm, rhs_hint.jvm].contains(&JvmType::Long) {
+                            (JvmType::Long, "java/lang/Long")
+                        } else {
+                            (JvmType::Int, "java/lang/Integer")
+                        };
+                        let operand = Self::elem_type_info(kind);
+                        self.coerce_to(&recv_info, &operand);
+                        let right = self.emit_expr(args[0].value)?;
+                        self.coerce_to(&right, &operand);
+                        let compare = self.cf.cp.add_methodref(owner, "compare", &format!("({0}{0})I", operand.desc));
+                        self.cb.emit_op_u16(op::INVOKESTATIC, compare);
+                        Some(Self::elem_type_info(JvmType::Int))
                     }
                     "inv" if args.is_empty() => {
                         if recv_info.jvm == JvmType::Long {
@@ -10014,54 +11534,15 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                             }
                         }
                     }
-                    "until" | "downTo" if !args.is_empty() => {
-                        self.compiler.needs_int_range_cls = true;
-                        let rcls = format!("{}K3IntRange", self.compiler.pkg_prefix);
-                        let sslot = self.alloc_temp(TypeInfo::primitive(JvmType::Int, "I"));
-                        self.coerce_to(&recv_info, &TypeInfo::primitive(JvmType::Int, "I"));
-                        self.cb.emit_store(JvmType::Int, sslot);
-                        let eslot = self.alloc_temp(TypeInfo::primitive(JvmType::Int, "I"));
-                        let ei = self.emit_expr(args[0].value)?;
-                        self.coerce_to(&ei, &TypeInfo::primitive(JvmType::Int, "I"));
-                        if mname == "until" {
-                            self.cb.emit_u8(op::ICONST_1);
-                            self.cb.emit_u8(op::ISUB);
-                        }
-                        self.cb.emit_store(JvmType::Int, eslot);
-                        let cidx = self.cf.cp.add_class(&rcls);
-                        let init = self.cf.cp.add_methodref(&rcls, "<init>", "(III)V");
-                        self.cb.emit_op_u16(op::NEW, cidx);
-                        self.cb.emit_u8(op::DUP);
-                        self.cb.emit_load(JvmType::Int, sslot);
-                        self.cb.emit_load(JvmType::Int, eslot);
-                        self.cb
-                            .emit_u8(if mname == "downTo" { op::ICONST_M1 } else { op::ICONST_1 });
-                        self.cb.emit_op_u16(op::INVOKESPECIAL, init);
-                        Some(TypeInfo::reference(&rcls))
+                    "until" | "downTo" if args.len() == 1 => {
+                        Some(self.emit_progression_call(&recv_info, args[0].value, mname == "downTo")?)
                     }
-                    "step"
-                        if !args.is_empty()
-                            && recv_info
-                                .internal_class
-                                .as_deref()
-                                .is_some_and(|c| c.ends_with("K3IntRange")) =>
-                    {
-                        let rcls = recv_info.internal_class.clone().unwrap();
-                        let si = self.emit_expr(args[0].value)?;
-                        self.coerce_to(&si, &TypeInfo::primitive(JvmType::Int, "I"));
-                        let m = self
-                            .cf
-                            .cp
-                            .add_methodref(&rcls, "step", &format!("(I)L{rcls};"));
-                        self.cb.emit_op_u16(op::INVOKEVIRTUAL, m);
-                        Some(TypeInfo::reference(&rcls))
+                    "step" if args.len() == 1 && JvmCompiler::progression_element(&recv_info).is_some() => {
+                        Some(self.emit_progression_step(&recv_info, args[0].value)?)
                     }
                     "reversed"
                         if args.is_empty()
-                            && recv_info
-                                .internal_class
-                                .as_deref()
-                                .is_some_and(|c| c.ends_with("K3IntRange")) =>
+                            && JvmCompiler::progression_element(&recv_info).is_some() =>
                     {
                         let rcls = recv_info.internal_class.clone().unwrap();
                         let m = self
@@ -10073,10 +11554,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                     }
                     "toList"
                         if args.is_empty()
-                            && recv_info
-                                .internal_class
-                                .as_deref()
-                                .is_some_and(|c| c.ends_with("K3IntRange")) =>
+                            && JvmCompiler::progression_element(&recv_info).is_some() =>
                     {
                         let rcls = recv_info.internal_class.clone().unwrap();
                         let m = self
@@ -10088,10 +11566,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                     }
                     "isEmpty" | "isNotEmpty" if args.is_empty() => {
                         let neg = mname == "isNotEmpty";
-                        if recv_info
-                            .internal_class
-                            .as_deref()
-                            .is_some_and(|c| c.ends_with("K3IntRange"))
+                        if JvmCompiler::progression_element(&recv_info).is_some()
                         {
                             let rcls = recv_info.internal_class.clone().unwrap();
                             let m = self.cf.cp.add_methodref(&rcls, "isEmpty", "()Z");
@@ -10474,37 +11949,17 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         self.cb.emit_op_u16(op::INVOKEVIRTUAL, m);
                         Some(TypeInfo::primitive(JvmType::Boolean, "Z"))
                     }
-                    "contains" if !args.is_empty() => {
-                        if recv_info.desc == "Ljava/lang/String;" {
-                            let a0 = self.emit_expr(args[0].value)?;
-                            self.coerce_to(&a0, &TypeInfo::reference("java/lang/String"));
-                            let m = self.cf.cp.add_methodref(
-                                "java/lang/String",
-                                "contains",
-                                "(Ljava/lang/CharSequence;)Z",
-                            );
-                            self.cb.emit_op_u16(op::INVOKEVIRTUAL, m);
-                        } else if recv_info
-                            .internal_class
-                            .as_deref()
-                            .is_some_and(|c| c.ends_with("K3IntRange"))
-                        {
-                            let rcls = recv_info.internal_class.clone().unwrap();
-                            let a0 = self.emit_expr(args[0].value)?;
-                            self.coerce_to(&a0, &TypeInfo::primitive(JvmType::Int, "I"));
-                            let m = self.cf.cp.add_methodref(&rcls, "contains", "(I)Z");
-                            self.cb.emit_op_u16(op::INVOKEVIRTUAL, m);
-                        } else {
-                            let a0 = self.emit_expr(args[0].value)?;
-                            let _ = self.emit_box(&a0);
-                            let m = self.cf.cp.add_interface_methodref(
-                                "java/util/Collection",
-                                "contains",
-                                "(Ljava/lang/Object;)Z",
-                            );
-                            self.cb.emit_invoke_interface(m, 2);
+                    "contains" if args.len() == 1 && recv_info.jvm == JvmType::Ref => {
+                        let receiver_slot = self.alloc_temp(recv_info.clone());
+                        self.cb.emit_store(JvmType::Ref, receiver_slot);
+                        let argument = self.emit_expr(args[0].value)?;
+                        if argument.is_never {
+                            return Ok(argument);
                         }
-                        Some(TypeInfo::primitive(JvmType::Boolean, "Z"))
+                        let argument_slot = self.alloc_temp(argument.clone());
+                        self.cb.emit_store(argument.jvm, argument_slot);
+                        self.emit_container_membership(&recv_info, receiver_slot, &argument, argument_slot);
+                        Some(Self::elem_type_info(JvmType::Boolean))
                     }
                     "indexOf" | "lastIndexOf"
                         if recv_info.desc == "Ljava/lang/String;" && !args.is_empty() =>
@@ -10587,74 +12042,15 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         self.cb.emit_op_u16(op::INVOKEVIRTUAL, m);
                         Some(TypeInfo::array_of(JvmType::Char))
                     }
-                    "downTo" | "until" if args.len() == 1 => {
-                        self.compiler.needs_int_range_cls = true;
-                        let is_down = mname == "downTo";
-                        self.coerce_to(&recv_info, &TypeInfo::primitive(JvmType::Int, "I"));
-                        let lslot = self.alloc_temp(TypeInfo::primitive(JvmType::Int, "I"));
-                        self.cb.emit_store(JvmType::Int, lslot);
-                        let rti = self.emit_expr(args[0].value)?;
-                        self.coerce_to(&rti, &TypeInfo::primitive(JvmType::Int, "I"));
-                        if !is_down {
-                            self.cb.emit_u8(op::ICONST_1);
-                            self.cb.emit_u8(op::ISUB);
-                        }
-                        let rslot = self.alloc_temp(TypeInfo::primitive(JvmType::Int, "I"));
-                        self.cb.emit_store(JvmType::Int, rslot);
-                        let cls_name = format!("{}K3IntRange", self.compiler.pkg_prefix);
-                        let cidx = self.cf.cp.add_class(&cls_name);
-                        let init = self.cf.cp.add_methodref(&cls_name, "<init>", "(III)V");
-                        self.cb.emit_op_u16(op::NEW, cidx);
-                        self.cb.emit_u8(op::DUP);
-                        self.cb.emit_load(JvmType::Int, lslot);
-                        self.cb.emit_load(JvmType::Int, rslot);
-                        self.cb.emit_u8(if is_down { op::ICONST_M1 } else { op::ICONST_1 });
-                        self.cb.emit_op_u16(op::INVOKESPECIAL, init);
-                        Some(TypeInfo::reference(&cls_name))
+                    "until" | "downTo" if args.len() == 1 => {
+                        Some(self.emit_progression_call(&recv_info, args[0].value, mname == "downTo")?)
                     }
-                    "step"
-                        if args.len() == 1
-                            && recv_info
-                                .internal_class
-                                .as_deref()
-                                .is_some_and(|c| c.ends_with("K3IntRange")) =>
-                    {
-                        let rcls = recv_info.internal_class.clone().unwrap();
-                        let rslot = self.alloc_temp(recv_info.clone());
-                        self.cb.emit_store(JvmType::Ref, rslot);
-                        let sti = self.emit_expr(args[0].value)?;
-                        self.coerce_to(&sti, &TypeInfo::primitive(JvmType::Int, "I"));
-                        let sslot = self.alloc_temp(TypeInfo::primitive(JvmType::Int, "I"));
-                        self.cb.emit_store(JvmType::Int, sslot);
-                        // Preserve sign of existing step
-                        let f_first = self.cf.cp.add_fieldref(&rcls, "first", "I");
-                        let f_last = self.cf.cp.add_fieldref(&rcls, "last", "I");
-                        let f_step = self.cf.cp.add_fieldref(&rcls, "step", "I");
-                        self.cb.emit_load(JvmType::Ref, rslot);
-                        self.cb.emit_op_u16(op::GETFIELD, f_step);
-                        let pos_br = self.cb.emit_branch(op::IFGE);
-                        self.cb.emit_load(JvmType::Int, sslot);
-                        self.cb.emit_u8(op::INEG);
-                        self.cb.emit_store(JvmType::Int, sslot);
-                        self.cb.patch_branch(pos_br);
-                        let cidx = self.cf.cp.add_class(&rcls);
-                        let init = self.cf.cp.add_methodref(&rcls, "<init>", "(III)V");
-                        self.cb.emit_op_u16(op::NEW, cidx);
-                        self.cb.emit_u8(op::DUP);
-                        self.cb.emit_load(JvmType::Ref, rslot);
-                        self.cb.emit_op_u16(op::GETFIELD, f_first);
-                        self.cb.emit_load(JvmType::Ref, rslot);
-                        self.cb.emit_op_u16(op::GETFIELD, f_last);
-                        self.cb.emit_load(JvmType::Int, sslot);
-                        self.cb.emit_op_u16(op::INVOKESPECIAL, init);
-                        Some(recv_info.clone())
+                    "step" if args.len() == 1 && JvmCompiler::progression_element(&recv_info).is_some() => {
+                        Some(self.emit_progression_step(&recv_info, args[0].value)?)
                     }
                     "reversed"
                         if args.is_empty()
-                            && recv_info
-                                .internal_class
-                                .as_deref()
-                                .is_some_and(|c| c.ends_with("K3IntRange")) =>
+                            && JvmCompiler::progression_element(&recv_info).is_some() =>
                     {
                         let rcls = recv_info.internal_class.clone().unwrap();
                         let m = self
@@ -10676,6 +12072,20 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         );
                         self.cb.emit_invoke_interface(m, 2);
                         Some(TypeInfo::primitive(JvmType::Boolean, "Z"))
+                    }
+                    "clear" if args.is_empty() && recv_info.desc == "Ljava/lang/StringBuilder;" => {
+                        self.cb.emit_u8(op::DUP);
+                        self.cb.emit_u8(op::ICONST_0);
+                        let method = self.cf.cp.add_methodref("java/lang/StringBuilder", "setLength", "(I)V");
+                        self.cb.emit_op_u16(op::INVOKEVIRTUAL, method);
+                        Some(recv_info.clone())
+                    }
+                    "clear" if args.is_empty() && matches!(recv_info.internal_class.as_deref(),
+                        Some("java/util/Map" | "java/util/HashMap" | "java/util/LinkedHashMap")) =>
+                    {
+                        let clear = self.cf.cp.add_interface_methodref("java/util/Map", "clear", "()V");
+                        self.cb.emit_invoke_interface(clear, 1);
+                        Some(TypeInfo::void())
                     }
                     "clear" if args.is_empty() && recv_info.jvm == JvmType::Ref => {
                         let m = self
@@ -10743,8 +12153,8 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                                 let _ = self.emit_array_load(elem_jvm);
                                 self.cb.emit_store(elem_ti.jvm, el_slot);
                                 self.locals.push(FastMap::default());
-                                self.locals.last_mut().unwrap().insert(acc_name, LocalVar { slot: acc_slot, info: init_ti.clone() });
-                                self.locals.last_mut().unwrap().insert(el_name, LocalVar { slot: el_slot, info: elem_ti });
+                                self.locals.last_mut().unwrap().insert(acc_name, LocalVar { slot: acc_slot, info: init_ti.clone(), cell: false });
+                                self.locals.last_mut().unwrap().insert(el_name, LocalVar { slot: el_slot, info: elem_ti, cell: false });
                                 let res_ti = self.emit_block(body, true)?;
                                 self.locals.pop();
                                 self.coerce_to(&res_ti, &init_ti);
@@ -10771,8 +12181,8 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                                 self.cb.emit_invoke_interface(mnx, 1);
                                 self.cb.emit_store(JvmType::Ref, el_slot);
                                 self.locals.push(FastMap::default());
-                                self.locals.last_mut().unwrap().insert(acc_name, LocalVar { slot: acc_slot, info: init_ti.clone() });
-                                self.locals.last_mut().unwrap().insert(el_name, LocalVar { slot: el_slot, info: TypeInfo::reference("java/lang/Object") });
+                                self.locals.last_mut().unwrap().insert(acc_name, LocalVar { slot: acc_slot, info: init_ti.clone(), cell: false });
+                                self.locals.last_mut().unwrap().insert(el_name, LocalVar { slot: el_slot, info: TypeInfo::reference("java/lang/Object"), cell: false });
                                 let res_ti = self.emit_block(body, true)?;
                                 self.locals.pop();
                                 self.coerce_to(&res_ti, &init_ti);
@@ -10936,6 +12346,20 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         );
                         self.cb.emit_invoke_interface(m, 2);
                         Some(TypeInfo::primitive(JvmType::Boolean, "Z"))
+                    }
+                    "clear" if args.is_empty() && recv_info.desc == "Ljava/lang/StringBuilder;" => {
+                        self.cb.emit_u8(op::DUP);
+                        self.cb.emit_u8(op::ICONST_0);
+                        let method = self.cf.cp.add_methodref("java/lang/StringBuilder", "setLength", "(I)V");
+                        self.cb.emit_op_u16(op::INVOKEVIRTUAL, method);
+                        Some(recv_info.clone())
+                    }
+                    "clear" if args.is_empty() && matches!(recv_info.internal_class.as_deref(),
+                        Some("java/util/Map" | "java/util/HashMap" | "java/util/LinkedHashMap")) =>
+                    {
+                        let clear = self.cf.cp.add_interface_methodref("java/util/Map", "clear", "()V");
+                        self.cb.emit_invoke_interface(clear, 1);
+                        Some(TypeInfo::void())
                     }
                     "clear" if args.is_empty() => {
                         let m = self
@@ -11156,6 +12580,14 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         self.cb.emit_op_u16(op::INVOKEVIRTUAL, sb_ts);
                         Some(TypeInfo::reference("java/lang/String"))
                     }
+                    "sortedBy" | "sortedByDescending" if matches!(
+                        recv_info.internal_class.as_deref(),
+                        Some("java/util/Collection" | "java/util/List" | "java/util/ArrayList"
+                             | "java/util/Set" | "java/util/LinkedHashSet")
+                    ) && (trailing_lambda.is_some() || args.len() == 1) => {
+                        let selector = trailing_lambda.unwrap_or_else(|| args[0].value);
+                        Some(self.emit_sorted_collection(&recv_info, selector, mname == "sortedByDescending")?)
+                    }
                     "map" | "filter" | "forEach" if trailing_lambda.is_some() => {
                         Some(self.emit_collection_lambda_op(
                             recv_info.clone(),
@@ -11372,7 +12804,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                     pname,
                     LocalVar {
                         slot: arg_slot,
-                        info: arg_info,
+                        info: arg_info, cell: false
                     },
                 );
             } else {
@@ -11380,7 +12812,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                     "it".to_string(),
                     LocalVar {
                         slot: arg_slot,
-                        info: arg_info,
+                        info: arg_info, cell: false
                     },
                 );
             }
@@ -11389,6 +12821,95 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             return Ok(rt);
         }
         Ok(TypeInfo::void())
+    }
+
+    fn emit_sorted_collection(
+        &mut self,
+        receiver: &TypeInfo,
+        selector: ExprId,
+        descending: bool,
+    ) -> Result<TypeInfo, CodegenError> {
+        let helper = format!("{}$CollectionSort", self.compiler.main_internal);
+        let descriptor = "(Ljava/util/Collection;Ljava/util/function/Function;)Ljava/util/List;";
+        if self
+            .compiler
+            .emitted_classes
+            .insert(helper.clone(), ())
+            .is_none()
+        {
+            // Static interface methods are valid in Java 8 classfiles. The
+            // straight-line adapter needs no additional stack map frames.
+            let mut cf = ClassFileBuilder::new(&helper, "java/lang/Object", ACC_PUBLIC | ACC_SUPER);
+            cf.set_major_version(52);
+            let list = cf.cp.add_class("java/util/ArrayList");
+            let copy =
+                cf.cp
+                    .add_methodref("java/util/ArrayList", "<init>", "(Ljava/util/Collection;)V");
+            let natural = cf.cp.add_interface_methodref(
+                "java/util/Comparator",
+                "naturalOrder",
+                "()Ljava/util/Comparator;",
+            );
+            let nulls = cf.cp.add_interface_methodref(
+                "java/util/Comparator",
+                "nullsFirst",
+                "(Ljava/util/Comparator;)Ljava/util/Comparator;",
+            );
+            let comparing = cf.cp.add_interface_methodref(
+                "java/util/Comparator",
+                "comparing",
+                "(Ljava/util/function/Function;Ljava/util/Comparator;)Ljava/util/Comparator;",
+            );
+            let reversed = cf.cp.add_interface_methodref(
+                "java/util/Comparator",
+                "reversed",
+                "()Ljava/util/Comparator;",
+            );
+            let sort =
+                cf.cp
+                    .add_methodref("java/util/ArrayList", "sort", "(Ljava/util/Comparator;)V");
+            for (name, descending) in [("sortedBy", false), ("sortedByDescending", true)] {
+                let mut body = CodeBuilder::new();
+                body.emit_op_u16(op::NEW, list);
+                body.emit_u8(op::DUP);
+                body.emit_load(JvmType::Ref, 0);
+                body.emit_op_u16(op::INVOKESPECIAL, copy);
+                body.emit_u8(op::DUP);
+                body.emit_load(JvmType::Ref, 1);
+                body.emit_op_u16(op::INVOKESTATIC, natural);
+                body.emit_op_u16(op::INVOKESTATIC, nulls);
+                body.emit_op_u16(op::INVOKESTATIC, comparing);
+                if descending {
+                    body.emit_invoke_interface(reversed, 1);
+                }
+                body.emit_op_u16(op::INVOKEVIRTUAL, sort);
+                body.emit_u8(op::ARETURN);
+                cf.add_method(
+                    ACC_PUBLIC | ACC_STATIC,
+                    name,
+                    descriptor,
+                    Some(body.finish(4, 2)),
+                );
+            }
+            self.compiler.entries.push(JarEntry {
+                name: format!("{helper}.class"),
+                data: cf.to_bytes(),
+            });
+        }
+        self.coerce_to(receiver, &TypeInfo::reference("java/util/Collection"));
+        let selector_type = self.emit_expr(selector)?;
+        self.coerce_to(
+            &selector_type,
+            &TypeInfo::reference("java/util/function/Function"),
+        );
+        let name = if descending {
+            "sortedByDescending"
+        } else {
+            "sortedBy"
+        };
+        let method = self.cf.cp.add_methodref(&helper, name, descriptor);
+        self.cb.emit_op_u16(op::INVOKESTATIC, method);
+        Ok(TypeInfo::reference("java/util/List"))
     }
 
     fn emit_collection_lambda_op(
@@ -11505,7 +13026,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 "this".to_string(),
                 LocalVar {
                     slot: this_slot,
-                    info: this_info.clone(),
+                    info: this_info.clone(), cell: false
                 },
             );
             let prev_this = self.this_internal.clone();
@@ -11524,6 +13045,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
         subject_var: Option<Ident>,
         entries_slice: WhenEntrySlice,
         need_value: bool,
+        tail_position: bool,
     ) -> Result<TypeInfo, CodegenError> {
         let entries = self.compiler.file.when_entries(entries_slice).to_vec();
         self.locals.push(FastMap::default());
@@ -11574,7 +13096,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
         for entry in entries {
             if entry.is_else {
                 has_else = true;
-                let bt = self.emit_expr_ctx(entry.body, use_val)?;
+                let bt = self.emit_expr_in_position(entry.body, use_val, tail_position)?;
                 if !bt.is_never {
                     all_never = false;
                     if let Some(rs) = res_slot {
@@ -11666,62 +13188,15 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         }
                     }
                     WhenCondition::In { negated, range } => {
-                        if let Some((slot, ref st)) = sub_slot {
-                            let r_unw = self.unwrap_parens(range);
-                            if let Expr::Binary {
-                                left,
-                                op: rop @ (BinaryOp::RangeTo | BinaryOp::RangeUntil),
-                                right,
-                                ..
-                            } = *self.compiler.file.expr(r_unw)
-                            {
-                                let inclusive = rop == BinaryOp::RangeTo;
-                                self.cb.emit_load(st.jvm, slot);
-                                self.coerce_to(st, &TypeInfo::primitive(JvmType::Int, "I"));
-                                let lt = self.emit_expr(left)?;
-                                self.coerce_to(&lt, &TypeInfo::primitive(JvmType::Int, "I"));
-                                let fail_lo = self.cb.emit_branch(op::IF_ICMPLT);
-                                self.cb.emit_load(st.jvm, slot);
-                                self.coerce_to(st, &TypeInfo::primitive(JvmType::Int, "I"));
-                                let rt = self.emit_expr(right)?;
-                                self.coerce_to(&rt, &TypeInfo::primitive(JvmType::Int, "I"));
-                                let fail_hi = self
-                                    .cb
-                                    .emit_branch(if inclusive { op::IF_ICMPGT } else { op::IF_ICMPGE });
-                                if !negated {
-                                    body_patches.push(self.cb.emit_branch(op::GOTO));
-                                    self.cb.patch_branch(fail_lo);
-                                    self.cb.patch_branch(fail_hi);
-                                } else {
-                                    let skip = self.cb.emit_branch(op::GOTO);
-                                    self.cb.patch_branch(fail_lo);
-                                    self.cb.patch_branch(fail_hi);
-                                    body_patches.push(self.cb.emit_branch(op::GOTO));
-                                    self.cb.patch_branch(skip);
-                                }
-                            } else {
-                                let rt = self.emit_expr(range)?;
-                                if rt.internal_class.as_deref().is_some_and(|c| c.ends_with("K3IntRange")) {
-                                    let rcls = rt.internal_class.clone().unwrap();
-                                    self.cb.emit_load(st.jvm, slot);
-                                    self.coerce_to(st, &TypeInfo::primitive(JvmType::Int, "I"));
-                                    let m = self.cf.cp.add_methodref(&rcls, "contains", "(I)Z");
-                                    self.cb.emit_op_u16(op::INVOKEVIRTUAL, m);
-                                } else {
-                                    self.cb.emit_load(st.jvm, slot);
-                                    let _ = self.emit_box(st);
-                                    let m = self.cf.cp.add_interface_methodref(
-                                        "java/util/Collection",
-                                        "contains",
-                                        "(Ljava/lang/Object;)Z",
-                                    );
-                                    self.cb.emit_invoke_interface(m, 2);
-                                }
-                                body_patches.push(
-                                    self.cb
-                                        .emit_branch(if negated { op::IFEQ } else { op::IFNE }),
-                                );
+                        if let Some((slot, ref subject)) = sub_slot {
+                            let rt = self.emit_expr(range)?;
+                            if rt.is_never {
+                                continue;
                             }
+                            let range_slot = self.alloc_temp(rt.clone());
+                            self.cb.emit_store(rt.jvm, range_slot);
+                            self.emit_container_membership(&rt, range_slot, subject, slot);
+                            body_patches.push(self.cb.emit_branch(if negated { op::IFEQ } else { op::IFNE }));
                         }
                     }
                 }
@@ -11731,7 +13206,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             for bp in body_patches {
                 self.cb.patch_branch(bp);
             }
-            let bt = self.emit_expr_ctx(entry.body, use_val)?;
+            let bt = self.emit_expr_in_position(entry.body, use_val, tail_position)?;
             if !bt.is_never {
                 all_never = false;
                 if let Some(rs) = res_slot {
@@ -11811,8 +13286,8 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
         cf.add_interface("java/util/function/Function");
         let mut ctor_desc = String::from("(");
         for (i, (_, lv)) in captured.iter().enumerate() {
-            cf.add_field(ACC_PRIVATE | ACC_FINAL, &format!("cap${i}"), &lv.info.desc);
-            ctor_desc.push_str(&lv.info.desc);
+            cf.add_field(ACC_PRIVATE | ACC_FINAL, &format!("cap${i}"), lv.storage_desc());
+            ctor_desc.push_str(lv.storage_desc());
         }
         ctor_desc.push_str(")V");
         let mut init_cb = CodeBuilder::new();
@@ -11822,21 +13297,21 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
         let mut cslot = 1u16;
         for (i, (_, lv)) in captured.iter().enumerate() {
             init_cb.emit_load(JvmType::Ref, 0);
-            init_cb.emit_load(lv.info.jvm, cslot);
-            let fr = cf.cp.add_fieldref(&lam_name, &format!("cap${i}"), &lv.info.desc);
+            init_cb.emit_load(lv.storage_jvm(), cslot);
+            let fr = cf.cp.add_fieldref(&lam_name, &format!("cap${i}"), lv.storage_desc());
             init_cb.emit_op_u16(op::PUTFIELD, fr);
-            cslot += lv.info.jvm.slots().max(1);
+            cslot += lv.storage_jvm().slots().max(1);
         }
         init_cb.emit_u8(op::RETURN);
         cf.add_method(ACC_PUBLIC, "<init>", &ctor_desc, Some(init_cb.finish(16, cslot.max(2))));
 
         let mut apply_cb = CodeBuilder::new();
         let mut lam_locals = vec![FastMap::default()];
-        lam_locals[0].insert("this".to_string(), LocalVar { slot: 0, info: TypeInfo::reference(&lam_name) });
+        lam_locals[0].insert("this".to_string(), LocalVar { slot: 0, info: TypeInfo::reference(&lam_name), cell: false });
         let mut next_slot = 2u16;
         if ps.len() <= 1 {
             let p0_name = ps.first().map(|p| self.compiler.file.str(p.name.name).to_string()).unwrap_or_else(|| "it".to_string());
-            lam_locals[0].insert(p0_name, LocalVar { slot: 1, info: TypeInfo::reference("java/lang/Object") });
+            lam_locals[0].insert(p0_name, LocalVar { slot: 1, info: TypeInfo::reference("java/lang/Object"), cell: false });
         } else {
             let arr_c = cf.cp.add_class("[Ljava/lang/Object;");
             apply_cb.emit_load(JvmType::Ref, 1);
@@ -11853,17 +13328,17 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 apply_cb.emit_store(JvmType::Ref, psl);
                 lam_locals[0].insert(
                     self.compiler.file.str(p.name.name).to_string(),
-                    LocalVar { slot: psl, info: TypeInfo::reference("java/lang/Object") },
+                    LocalVar { slot: psl, info: TypeInfo::reference("java/lang/Object"), cell: false },
                 );
             }
         }
         for (i, (cname, lv)) in captured.iter().enumerate() {
             apply_cb.emit_load(JvmType::Ref, 0);
-            let fr = cf.cp.add_fieldref(&lam_name, &format!("cap${i}"), &lv.info.desc);
+            let fr = cf.cp.add_fieldref(&lam_name, &format!("cap${i}"), lv.storage_desc());
             apply_cb.emit_op_u16(op::GETFIELD, fr);
-            apply_cb.emit_store(lv.info.jvm, next_slot);
-            lam_locals[0].insert(cname.clone(), LocalVar { slot: next_slot, info: lv.info.clone() });
-            next_slot += lv.info.jvm.slots().max(1);
+            apply_cb.emit_store(lv.storage_jvm(), next_slot);
+            lam_locals[0].insert(cname.clone(), LocalVar { slot: next_slot, info: lv.info.clone(), cell: lv.cell });
+            next_slot += lv.storage_jvm().slots().max(1);
         }
         let mut max_locals = next_slot.max(4);
         let mut loop_stack = Vec::new();
@@ -11881,6 +13356,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             local_fns: FastMap::default(),
             this_internal: None,
             ret_info: &obj_ret,
+            tail_call: None,
         };
         let rt = lmg.emit_expr(expr_body)?;
         if !rt.is_never {
@@ -11899,7 +13375,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
         self.cb.emit_op_u16(op::NEW, cidx);
         self.cb.emit_u8(op::DUP);
         for (_, lv) in &captured {
-            self.cb.emit_load(lv.info.jvm, lv.slot);
+            self.cb.emit_load(lv.storage_jvm(), lv.slot);
         }
         self.cb.emit_op_u16(op::INVOKESPECIAL, init);
         Ok(TypeInfo::reference("java/util/function/Function"))
@@ -12095,7 +13571,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         "this".to_string(),
                         LocalVar {
                             slot: 0,
-                            info: TypeInfo::reference(this_int),
+                            info: TypeInfo::reference(this_int), cell: false
                         },
                     ));
                 }
@@ -12111,8 +13587,8 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
         let mut ctor_desc = String::from("(");
         for (i, (_, lv)) in captured.iter().enumerate() {
             let fname = format!("cap${i}");
-            cf.add_field(ACC_PRIVATE | ACC_FINAL, &fname, &lv.info.desc);
-            ctor_desc.push_str(&lv.info.desc);
+            cf.add_field(ACC_PRIVATE | ACC_FINAL, &fname, lv.storage_desc());
+            ctor_desc.push_str(lv.storage_desc());
         }
         ctor_desc.push_str(")V");
 
@@ -12125,10 +13601,10 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
         for (i, (_, lv)) in captured.iter().enumerate() {
             let fname = format!("cap${i}");
             init_cb.emit_load(JvmType::Ref, 0);
-            init_cb.emit_load(lv.info.jvm, cslot);
-            let fr = cf.cp.add_fieldref(&lam_name, &fname, &lv.info.desc);
+            init_cb.emit_load(lv.storage_jvm(), cslot);
+            let fr = cf.cp.add_fieldref(&lam_name, &fname, lv.storage_desc());
             init_cb.emit_op_u16(op::PUTFIELD, fr);
-            cslot += lv.info.jvm.slots();
+            cslot += lv.storage_jvm().slots();
         }
         init_cb.emit_u8(op::RETURN);
         cf.add_method(ACC_PUBLIC, "<init>", &ctor_desc, Some(init_cb.finish(16, cslot.max(2))));
@@ -12165,6 +13641,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                         local_fns: FastMap::default(),
                         this_internal: None,
                         ret_info: &obj_ret,
+                        tail_call: None,
                     };
                     tmp_mg.cb.emit_load(JvmType::Ref, 1);
                     tmp_mg.coerce_to(&TypeInfo::reference("java/lang/Object"), &p0_ti);
@@ -12172,12 +13649,12 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 }
                 lam_locals[0].insert(
                     self.compiler.file.str(p0.name.name).to_string(),
-                    LocalVar { slot: psl, info: p0_ti },
+                    LocalVar { slot: psl, info: p0_ti, cell: false },
                 );
             } else {
                 lam_locals[0].insert(
                     self.compiler.file.str(p0.name.name).to_string(),
-                    LocalVar { slot: 1, info: p0_ti },
+                    LocalVar { slot: 1, info: p0_ti, cell: false },
                 );
             }
         } else {
@@ -12185,7 +13662,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                 "it".to_string(),
                 LocalVar {
                     slot: 1,
-                    info: TypeInfo::reference("java/lang/Object"),
+                    info: TypeInfo::reference("java/lang/Object"), cell: false
                 },
             );
         }
@@ -12207,7 +13684,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                     self.compiler.file.str(p.name.name).to_string(),
                     LocalVar {
                         slot: psl,
-                        info: TypeInfo::reference("java/lang/Object"),
+                        info: TypeInfo::reference("java/lang/Object"), cell: false
                     },
                 );
             }
@@ -12215,17 +13692,17 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
         for (i, (cname, lv)) in captured.iter().enumerate() {
             let fname = format!("cap${i}");
             apply_cb.emit_load(JvmType::Ref, 0);
-            let fr = cf.cp.add_fieldref(&lam_name, &fname, &lv.info.desc);
+            let fr = cf.cp.add_fieldref(&lam_name, &fname, lv.storage_desc());
             apply_cb.emit_op_u16(op::GETFIELD, fr);
-            apply_cb.emit_store(lv.info.jvm, next_slot);
+            apply_cb.emit_store(lv.storage_jvm(), next_slot);
             lam_locals[0].insert(
                 cname.clone(),
                 LocalVar {
                     slot: next_slot,
-                    info: lv.info.clone(),
+                    info: lv.info.clone(), cell: lv.cell
                 },
             );
-            next_slot += lv.info.jvm.slots().max(1);
+            next_slot += lv.storage_jvm().slots().max(1);
         }
         let mut max_locals = next_slot.max(4);
         let mut loop_stack = Vec::new();
@@ -12243,6 +13720,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
             local_fns: FastMap::default(),
             this_internal: self.this_internal.clone(),
             ret_info: &obj_ret,
+            tail_call: None,
         };
         let rt = lmg.emit_block(body, true)?;
         if !rt.is_never {
@@ -12284,6 +13762,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
                     local_fns: FastMap::default(),
                     this_internal: Some(lam_name.clone()),
                     ret_info: &sam_sig.ret,
+                    tail_call: None,
                 };
                 smg.cb.emit_load(JvmType::Ref, 0);
                 if sam_sig.params.is_empty() {
@@ -12331,7 +13810,7 @@ impl<'c, 'a, 'm> MethodGen<'c, 'a, 'm> {
         self.cb.emit_op_u16(op::NEW, cidx);
         self.cb.emit_u8(op::DUP);
         for (_, lv) in &captured {
-            self.cb.emit_load(lv.info.jvm, lv.slot);
+            self.cb.emit_load(lv.storage_jvm(), lv.slot);
         }
         self.cb.emit_op_u16(op::INVOKESPECIAL, init);
         Ok(ret_type)

@@ -1,6 +1,6 @@
 use k3_fir::FirResolver;
 use k3_ir::{format_ir_file, Fir2IrConverter, LoweringPipeline};
-use k3_jvm::compile_to_jar;
+use k3_jvm::{JvmModule, JvmSource, compile_modules_with_java, compile_to_jar};
 use k3_pkg::fs_util::{collect_kt_files, ensure_dir, hash_sources_and_tag};
 use k3_pkg::manifest::K3Manifest;
 use k3_pkg::maven::{maven_rel_path, resolve_dependencies};
@@ -15,7 +15,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const K3_VERSION: &str = "0.9.0";
+pub const K3_VERSION: &str = "0.10.0";
 
 pub struct RunOptions {
     pub strict: bool,
@@ -25,6 +25,9 @@ pub struct RunOptions {
     pub fat: bool,
     pub output: Option<String>,
     pub args: Vec<String>,
+    pub modules: Vec<String>,
+    pub jvm_class_dirs: Vec<String>,
+    pub entry: Option<String>,
 }
 
 pub fn cmd_lex(path: &str) -> Result<(), String> {
@@ -222,7 +225,29 @@ pub fn is_fast_jvm_compatible(file: &KtFile<'_>, fir: &k3_fir::FirModule) -> boo
     true
 }
 
-pub fn cmd_run(target: Option<&str>, opts: &RunOptions) -> Result<(), String> {
+pub fn cmd_run(targets: &[String], opts: &RunOptions) -> Result<(), String> {
+    if let Some(build) = native_build_input(targets, opts)? {
+        let tc = ToolchainInfo::detect();
+        let java = tc.java_bin.as_deref().ok_or("java not found")?;
+        let bytes = compile_native_inputs(&build, opts.strict)?;
+        // Run the exact native artifact. The file name includes the current
+        // process so concurrent runs cannot read a partially written JAR.
+        let path = std::env::temp_dir().join(format!("rustk3-{}.jar", std::process::id()));
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&path)
+            .map_err(|e| format!("Cannot create {}: {e}", path.display()))?;
+        let written = file.write_all(&bytes);
+        drop(file);
+        if let Err(error) = written {
+            let _ = fs::remove_file(&path);
+            return Err(format!("Cannot write temporary JAR: {error}"));
+        }
+        let result = Command::new(java).arg("-jar").arg(&path).args(&opts.args).status();
+        let _ = fs::remove_file(&path);
+        let status = result.map_err(|e| format!("Failed spawning java: {e}"))?;
+        return if status.success() { Ok(()) } else { Err(format!("Program exited with {status}")) };
+    }
+    let target = targets.first().map(String::as_str);
     if let Some(t) = target {
         let p = Path::new(t);
         if p.is_file() {
@@ -245,7 +270,15 @@ pub fn cmd_run(target: Option<&str>, opts: &RunOptions) -> Result<(), String> {
     Err("No k3.toml, Main.kt, or target .kt file specified".to_string())
 }
 
-pub fn cmd_build(target: Option<&str>, opts: &RunOptions) -> Result<(), String> {
+pub fn cmd_build(targets: &[String], opts: &RunOptions) -> Result<(), String> {
+    if let Some(build) = native_build_input(targets, opts)? {
+        let bytes = compile_native_inputs(&build, opts.strict)?;
+        let output = opts.output.as_ref().map(PathBuf::from).unwrap_or(build.output);
+        write_jar(&output, bytes)?;
+        println!("Built {}", output.display());
+        return Ok(());
+    }
+    let target = targets.first().map(String::as_str);
     if let Some(t) = target {
         let p = Path::new(t);
         if p.is_file() {
@@ -264,6 +297,286 @@ pub fn cmd_build(target: Option<&str>, opts: &RunOptions) -> Result<(), String> 
     let dir = target.map(Path::new).unwrap_or_else(|| Path::new("."));
     build_project(dir, opts)?;
     Ok(())
+}
+
+struct NativeModuleInput {
+    name: String,
+    dependencies: Vec<String>,
+    friends: Vec<String>,
+    depends_on: Vec<String>,
+    paths: Vec<PathBuf>,
+}
+
+struct NativeBuildInput {
+    modules: Vec<NativeModuleInput>,
+    jvm_class_dirs: Vec<(String, PathBuf)>,
+    entry: Option<PathBuf>,
+    output: PathBuf,
+}
+
+fn native_build_input(
+    targets: &[String],
+    opts: &RunOptions,
+) -> Result<Option<NativeBuildInput>, String> {
+    if !opts.jvm_class_dirs.is_empty() && opts.modules.is_empty() {
+        return Err("--jvm-class-dir requires named --module sources".into());
+    }
+    let explicit_native_input =
+        !opts.modules.is_empty() || targets.len() > 1 || opts.entry.is_some();
+    if opts.use_kotlinc && (opts.fast || explicit_native_input) {
+        return Err("Native compilation options cannot be combined with --kotlinc".into());
+    }
+    if !opts.fast && !explicit_native_input {
+        return Ok(None);
+    }
+    let entry = opts.entry.as_ref().map(PathBuf::from);
+    if !opts.modules.is_empty() {
+        if !targets.is_empty() {
+            return Err(
+                "Provide module source paths through --module, or use positional source files"
+                    .into(),
+            );
+        }
+        let modules = opts
+            .modules
+            .iter()
+            .map(|value| {
+                let (spec, path) = value.split_once('=').ok_or_else(|| {
+                    format!("Invalid --module '{value}', expected NAME[:DEP,...[:FRIEND,...[:COMMON,...]]]=PATH")
+                })?;
+                let mut fields = spec.splitn(4, ':');
+                let name = fields.next().unwrap_or_default();
+                let module_names = |names: &str| {
+                    names
+                        .split(',')
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                };
+                Ok(NativeModuleInput {
+                    name: name.to_owned(),
+                    dependencies: module_names(fields.next().unwrap_or_default()),
+                    friends: module_names(fields.next().unwrap_or_default()),
+                    depends_on: module_names(fields.next().unwrap_or_default()),
+                    paths: if Path::new(path).is_dir() {
+                        collect_kt_files(Path::new(path)).map_err(|e| format!("Cannot read {path}: {e}"))?
+                    } else {
+                        native_sources(Path::new(path))?
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let jvm_class_dirs = opts.jvm_class_dirs.iter().map(|value| {
+            let (name, directory) = value.split_once('=').ok_or_else(|| {
+                format!("Invalid --jvm-class-dir '{value}', expected MODULE=DIR")
+            })?;
+            if !modules.iter().any(|module| module.name == name) {
+                return Err(format!("Unknown JVM class module '{name}'"));
+            }
+            let directory = PathBuf::from(directory);
+            if !directory.is_dir() {
+                return Err(format!("Expected a JVM class directory: {}", directory.display()));
+            }
+            Ok((name.to_owned(), directory))
+        }).collect::<Result<Vec<_>, String>>()?;
+        return Ok(Some(NativeBuildInput {
+            modules,
+            jvm_class_dirs,
+            entry,
+            output: "app.jar".into(),
+        }));
+    }
+
+    let target = targets.first().map_or(Path::new("."), Path::new);
+    if targets.len() <= 1 && target.is_dir() {
+        let manifest_path = target.join("k3.toml");
+        let (src_dir, manifest_entry, output) = if manifest_path.is_file() {
+            let manifest = K3Manifest::from_file(&manifest_path)
+                .map_err(|e| format!("Cannot read {}: {e}", manifest_path.display()))?;
+            if !manifest.dependencies.is_empty() {
+                return Err(
+                    "Native compilation does not yet resolve JVM classes from Maven dependencies"
+                        .into(),
+                );
+            }
+            let manifest_entry = target.join(manifest.package.main);
+            (
+                target.join("src"),
+                manifest_entry.is_file().then_some(manifest_entry),
+                target
+                    .join("build")
+                    .join(format!("{}.jar", manifest.package.name)),
+            )
+        } else {
+            (target.to_path_buf(), None, PathBuf::from("app.jar"))
+        };
+        let paths = native_sources(&src_dir)?;
+        return Ok(Some(NativeBuildInput {
+            modules: vec![NativeModuleInput {
+                name: "main".into(),
+                dependencies: vec![],
+                friends: vec![],
+                depends_on: vec![],
+                paths,
+            }],
+            jvm_class_dirs: Vec::new(),
+            entry: entry.or(manifest_entry),
+            output,
+        }));
+    }
+    if !explicit_native_input {
+        // Preserve the existing single-file facade and cache behavior.
+        return Ok(None);
+    }
+    let paths = targets
+        .iter()
+        .map(|target| native_sources(Path::new(target)))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    Ok(Some(NativeBuildInput {
+        modules: vec![NativeModuleInput {
+            name: "main".into(),
+            dependencies: vec![],
+            friends: vec![],
+                depends_on: vec![],
+            paths,
+        }],
+        jvm_class_dirs: Vec::new(),
+        entry,
+        output: "app.jar".into(),
+    }))
+}
+
+fn native_sources(path: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut paths = if path.is_dir() {
+        collect_kt_files(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?
+    } else if path.is_file() && path.extension().is_some_and(|ext| ext == "kt") {
+        vec![path.to_path_buf()]
+    } else {
+        return Err(format!(
+            "Expected a Kotlin file or source directory: {}",
+            path.display()
+        ));
+    };
+    paths.sort();
+    if paths.is_empty() {
+        return Err(format!("No Kotlin files in {}", path.display()));
+    }
+    Ok(paths)
+}
+
+fn compile_native_inputs(build: &NativeBuildInput, strict: bool) -> Result<Vec<u8>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let sources = build
+        .modules
+        .iter()
+        .map(|module| {
+            module
+                .paths
+                .iter()
+                .map(|path| {
+                    let path = path
+                        .canonicalize()
+                        .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+                    if !seen.insert(path.clone()) {
+                        return Err(format!(
+                            "Kotlin source {} is listed more than once",
+                            path.display()
+                        ));
+                    }
+                    let source = fs::read_to_string(&path)
+                        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+                    Ok((path.to_string_lossy().into_owned(), source))
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let parsed = sources
+        .iter()
+        .map(|module| {
+            module
+                .iter()
+                .map(|(name, source)| {
+                    let file = Parser::from_source(source)
+                        .and_then(|parser| parser.parse_file())
+                        .map_err(|e| format!("{name}: {e}"))?;
+                    Ok((name, file))
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let jvm_sources: Vec<Vec<_>> = parsed
+        .iter()
+        .map(|module| {
+            module
+                .iter()
+                .map(|(name, file)| JvmSource { name, file })
+                .collect()
+        })
+        .collect();
+    let modules: Vec<_> = build
+        .modules
+        .iter()
+        .zip(&jvm_sources)
+        .map(|(module, sources)| JvmModule {
+            name: &module.name,
+            dependencies: &module.dependencies,
+            friends: &module.friends,
+            depends_on: &module.depends_on,
+            sources,
+        })
+        .collect();
+    let entry = build
+        .entry
+        .as_ref()
+        .map(|entry| {
+            entry
+                .canonicalize()
+                .map(|path| path.to_string_lossy().into_owned())
+                .map_err(|e| format!("Cannot open entry {}: {e}", entry.display()))
+        })
+        .transpose()?;
+    let mut class_inputs = Vec::new();
+    for (module, root) in &build.jvm_class_dirs {
+        let mut directories = vec![root.clone()];
+        let mut class_files = Vec::new();
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(&directory)
+                .map_err(|error| format!("Cannot read {}: {error}", directory.display()))?
+            {
+                let entry = entry.map_err(|error| error.to_string())?;
+                let kind = entry.file_type().map_err(|error| error.to_string())?;
+                let path = entry.path();
+                if kind.is_dir() {
+                    directories.push(path);
+                } else if kind.is_file() && path.extension().is_some_and(|extension| extension == "class")
+                    && path.file_name().is_none_or(|name| name != "module-info.class" && name != "package-info.class")
+                {
+                    class_files.push(path);
+                }
+            }
+        }
+        class_files.sort();
+        for path in class_files {
+            let bytes = fs::read(&path).map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
+            class_inputs.push((module.as_str(), bytes));
+        }
+    }
+    let classes: Vec<_> = class_inputs.iter().map(|(module, bytes)| (*module, bytes.as_slice())).collect();
+    compile_modules_with_java(&modules, entry.as_deref(), strict, &classes)
+        .map_err(|error| error.to_string())
+}
+
+fn write_jar(path: &Path, bytes: Vec<u8>) -> Result<(), String> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        ensure_dir(parent).map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+    }
+    fs::write(path, bytes).map_err(|e| format!("Cannot write {}: {e}", path.display()))
 }
 
 fn run_single_file(file_path: &Path, opts: &RunOptions) -> Result<(), String> {
@@ -290,7 +603,7 @@ fn run_single_file(file_path: &Path, opts: &RunOptions) -> Result<(), String> {
                 return Err("Compilation aborted due to FIR errors (--strict)".to_string());
             }
         }
-        let hash = hash_sources_and_tag(&[file_path.to_path_buf()], "fast-v0.9.0")
+        let hash = hash_sources_and_tag(&[file_path.to_path_buf()], "fast-v0.10.0")
             .map_err(|e| format!("{e}"))?;
         let cache = JarCache::new(tc.k3_home.clone());
         ensure_dir(&tc.k3_home.join("cache")).map_err(|e| format!("{e}"))?;

@@ -5,7 +5,7 @@ pub mod classfile;
 pub mod codegen;
 pub mod jar;
 
-pub use codegen::{compile_to_jar, CodegenError};
+pub use codegen::{CodegenError, JvmModule, JvmSource, compile_modules, compile_modules_with_java, compile_to_jar};
 
 #[cfg(test)]
 mod tests {

@@ -58,6 +58,10 @@ impl<'a> Fir2IrConverter<'a> {
             }
             TypeRef::Function { .. } => IrType::Function,
             TypeRef::Nullable { inner, .. } => IrType::Nullable(Box::new(self.type_of_ref(inner))),
+            TypeRef::DefinitelyNotNull { inner, .. } => match self.type_of_ref(inner) {
+                IrType::Nullable(inner) => *inner,
+                other => other,
+            },
         }
     }
 

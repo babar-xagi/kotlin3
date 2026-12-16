@@ -1,3 +1,4 @@
+use crate::fast_hash::FastMap;
 use crate::span::Span;
 use crate::token::TokenKind;
 
@@ -122,6 +123,12 @@ pub struct ImportDirective {
     pub span: Span,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TypeVariance {
+    In,
+    Out,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub enum TypeRef {
     Simple {
@@ -148,6 +155,10 @@ pub enum TypeRef {
         inner: TypeId,
         span: Span,
     },
+    DefinitelyNotNull {
+        inner: TypeId,
+        span: Span,
+    },
 }
 
 impl TypeRef {
@@ -157,7 +168,8 @@ impl TypeRef {
             Self::Simple { span, .. }
             | Self::Qualified { span, .. }
             | Self::Function { span, .. }
-            | Self::Nullable { span, .. } => span,
+            | Self::Nullable { span, .. }
+            | Self::DefinitelyNotNull { span, .. } => span,
         }
     }
 }
@@ -165,6 +177,7 @@ impl TypeRef {
 #[derive(Copy, Clone, Debug)]
 pub struct TypeParam {
     pub name: Ident,
+    pub is_reified: bool,
     pub upper_bound: Option<TypeId>,
     pub span: Span,
 }
@@ -658,6 +671,7 @@ pub struct AstPools {
     pub imports: Vec<ImportDirective>,
     pub modifiers: Vec<Modifier>,
     pub types: Vec<TypeRef>,
+    pub type_projections: FastMap<TypeId, TypeVariance>,
     pub type_ids: Vec<TypeId>,
     pub type_params: Vec<TypeParam>,
     pub params: Vec<ValueParam>,
@@ -681,6 +695,7 @@ pub struct AstPools {
 pub struct KtFile<'src> {
     pub source: &'src str,
     pub package_name: TextId,
+    pub jvm_name: Option<TextId>,
     pub package_segments: IdentSlice,
     pub imports: ImportSlice,
     pub declarations: DeclSlice,

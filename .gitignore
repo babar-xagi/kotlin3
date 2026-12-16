@@ -9,6 +9,11 @@ zig-out/
 zigk3/.zig-cache/
 zigk3/zig-out/
 
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+
 # JVM / Class files
 *.class
 *.jar
@@ -24,10 +29,11 @@ replay_pid*
 *.swp
 *.swo
 
-# Kotlin Gradle / Build caches & official Kotlin clone
+# Kotlin Gradle / Build caches & official Kotlin copies
 .kotlin/
 .gradle/
 build/
 dist/
 prompt.md
 kotlin/
+k3/

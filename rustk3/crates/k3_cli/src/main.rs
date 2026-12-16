@@ -20,7 +20,7 @@ Commands:
   remove <group:artifact>      Remove dependency from k3.toml
   sync [--refresh]             Sync Maven dependencies and write k3.lock
   run [file|dir] [opts] [--]   Compile (with SHA-256 cache) and execute Kotlin code
-  build [file|dir] [-o out]    Compile to runnable JAR (--fat for uber-JAR)
+  build [file...|dir] [-o out] Compile Kotlin sources to a JVM JAR
   test [filter]                Compile and execute k3.test suites
   check [file|dir] [--strict]  Run K2 FIR semantic & DFA type checking
   ir <file.kt>                 Dump lowered Kotlin IR
@@ -32,7 +32,10 @@ Commands:
   help                         Show this help message
 
 Options:
-  --fast                       Use zero-kotlinc direct JVM bytecode compiler
+  --fast                       Use the native JVM compiler
+  --module NAME[:DEPS[:FRIENDS[:COMMON]]]=DIR  Add a source module, with comma-separated names
+  --jvm-class-dir MODULE=DIR    Link classes compiled for a named native module
+  --entry FILE                 Select the Kotlin entry source for a native build
   --kotlinc                    Force kotlinc compilation path
   --fat                        Package self-contained fat/uber JAR
   --strict                     Treat FIR warnings/errors as fatal
@@ -44,7 +47,7 @@ Options:
     );
 }
 
-fn parse_opts(args: &[String]) -> (Vec<String>, RunOptions) {
+fn parse_opts(args: &[String]) -> Result<(Vec<String>, RunOptions), String> {
     let mut positional = Vec::new();
     let mut opts = RunOptions {
         strict: false,
@@ -54,6 +57,9 @@ fn parse_opts(args: &[String]) -> (Vec<String>, RunOptions) {
         fat: false,
         output: None,
         args: Vec::new(),
+        modules: Vec::new(),
+        jvm_class_dirs: Vec::new(),
+        entry: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -68,6 +74,16 @@ fn parse_opts(args: &[String]) -> (Vec<String>, RunOptions) {
             "--fast" => opts.fast = true,
             "--kotlinc" => opts.use_kotlinc = true,
             "--fat" => opts.fat = true,
+            "--module" | "--entry" | "--jvm-class-dir" => {
+                let value = args.get(i + 1).filter(|arg| !arg.starts_with('-'))
+                    .ok_or_else(|| format!("Missing value for {a}"))?;
+                match a.as_str() {
+                    "--module" => opts.modules.push(value.clone()),
+                    "--jvm-class-dir" => opts.jvm_class_dirs.push(value.clone()),
+                    _ => opts.entry = Some(value.clone()),
+                }
+                i += 1;
+            }
             "-o" | "--output" => {
                 if i + 1 < args.len() {
                     opts.output = Some(args[i + 1].clone());
@@ -78,7 +94,7 @@ fn parse_opts(args: &[String]) -> (Vec<String>, RunOptions) {
         }
         i += 1;
     }
-    (positional, opts)
+    Ok((positional, opts))
 }
 
 fn run_cli() -> Result<(), String> {
@@ -115,7 +131,7 @@ fn run_cli() -> Result<(), String> {
             cmd_ir(p)
         }
         "check" => {
-            let (pos, opts) = parse_opts(rest);
+            let (pos, opts) = parse_opts(rest)?;
             cmd_check(pos.first().map(String::as_str), opts.strict)
         }
         "init" => {
@@ -155,15 +171,15 @@ fn run_cli() -> Result<(), String> {
             cmd_sync(refresh)
         }
         "run" => {
-            let (pos, opts) = parse_opts(rest);
-            cmd_run(pos.first().map(String::as_str), &opts)
+            let (pos, opts) = parse_opts(rest)?;
+            cmd_run(&pos, &opts)
         }
         "build" => {
-            let (pos, opts) = parse_opts(rest);
-            cmd_build(pos.first().map(String::as_str), &opts)
+            let (pos, opts) = parse_opts(rest)?;
+            cmd_build(&pos, &opts)
         }
         "test" => {
-            let (pos, opts) = parse_opts(rest);
+            let (pos, opts) = parse_opts(rest)?;
             cmd_test(pos.first().map(String::as_str), &opts)
         }
         other => Err(format!("Unknown command '{other}'. Try `k3 help`.")),

@@ -300,7 +300,11 @@ pub struct ClassFileBuilder {
     pub methods: Vec<MethodInfo>,
     pub source_file: Option<u16>,
     code_attr_utf8: u16,
+    major_version: u16,
     source_file_utf8: Option<u16>,
+    signature: Option<(u16, u16)>,
+    inner_classes_attr: Option<u16>,
+    inner_classes: Vec<[u16; 4]>,
 }
 
 impl ClassFileBuilder {
@@ -319,13 +323,36 @@ impl ClassFileBuilder {
             methods: Vec::new(),
             source_file: None,
             code_attr_utf8,
+            major_version: 49,
             source_file_utf8: None,
+            signature: None,
+            inner_classes_attr: None,
+            inner_classes: Vec::new(),
         }
+    }
+
+    pub fn set_major_version(&mut self, major_version: u16) {
+        self.major_version = major_version;
     }
 
     pub fn set_source_file(&mut self, name: &str) {
         self.source_file_utf8 = Some(self.cp.add_utf8("SourceFile"));
         self.source_file = Some(self.cp.add_utf8(name));
+    }
+
+    pub fn set_signature(&mut self, signature: &str) {
+        self.signature = Some((self.cp.add_utf8("Signature"), self.cp.add_utf8(signature)));
+    }
+
+    pub fn add_inner_class(&mut self, inner: &str, outer: &str, name: &str, access: u16) {
+        self.inner_classes_attr = Some(self.cp.add_utf8("InnerClasses"));
+        let inner = self.cp.add_class(inner);
+        let outer = self.cp.add_class(outer);
+        let name = self.cp.add_utf8(name);
+        let entry = [inner, outer, name, access];
+        if !self.inner_classes.contains(&entry) {
+            self.inner_classes.push(entry);
+        }
     }
 
     pub fn add_interface(&mut self, internal_name: &str) {
@@ -365,7 +392,7 @@ impl ClassFileBuilder {
         // Magic + Java 5 classfile format (v49.0): eliminates StackMapTable verification failures.
         out.extend_from_slice(&0xCAFEBABEu32.to_be_bytes());
         out.extend_from_slice(&0u16.to_be_bytes());
-        out.extend_from_slice(&49u16.to_be_bytes());
+        out.extend_from_slice(&self.major_version.to_be_bytes());
 
         self.cp.write_to(&mut out);
 
@@ -413,13 +440,26 @@ impl ClassFileBuilder {
             }
         }
 
-        if let (Some(sf_attr), Some(sf_idx)) = (self.source_file_utf8, self.source_file) {
-            out.extend_from_slice(&1u16.to_be_bytes());
-            out.extend_from_slice(&sf_attr.to_be_bytes());
+        let source = self.source_file_utf8.zip(self.source_file);
+        let attributes = [source, self.signature];
+        let count = attributes.iter().flatten().count() as u16 + u16::from(self.inner_classes_attr.is_some());
+        out.extend_from_slice(&count.to_be_bytes());
+        for (attribute, value) in attributes.into_iter().flatten() {
+            out.extend_from_slice(&attribute.to_be_bytes());
             out.extend_from_slice(&2u32.to_be_bytes());
-            out.extend_from_slice(&sf_idx.to_be_bytes());
-        } else {
-            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+
+        if let Some(attribute) = self.inner_classes_attr {
+            out.extend_from_slice(&attribute.to_be_bytes());
+            let length = 2 + 8 * self.inner_classes.len() as u32;
+            out.extend_from_slice(&length.to_be_bytes());
+            out.extend_from_slice(&(self.inner_classes.len() as u16).to_be_bytes());
+            for entry in &self.inner_classes {
+                for item in entry {
+                    out.extend_from_slice(&item.to_be_bytes());
+                }
+            }
         }
 
         out

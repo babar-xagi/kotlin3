@@ -689,9 +689,40 @@ impl<'src> Parser<'src> {
         Ok((slice, text_id))
     }
 
+    fn file_jvm_name(&mut self, start: usize) -> Option<TextId> {
+        let header = &self.tokens[start..self.cursor];
+        let literal = header.windows(3).enumerate().find_map(|(index, prefix)| {
+            if prefix[0].kind != TokenKind::At || prefix[1].kind != TokenKind::File
+                || prefix[2].kind != TokenKind::Colon
+            {
+                return None;
+            }
+            let mut body = &header[index + 3..];
+            while body.get(1).is_some_and(|token| token.kind == TokenKind::Dot) {
+                body = &body[2..];
+            }
+            let [name, open, literal, close, ..] = body else { return None };
+            (name.text == "JvmName" && open.kind == TokenKind::LParen
+                && literal.kind == TokenKind::StringLiteral && close.kind == TokenKind::RParen)
+                .then_some(*literal)
+        })?;
+        let span = Span::new(literal.span.start + 1, literal.span.end - 1);
+        let raw = &self.source[span.start as usize..span.end as usize];
+        let value = self.unescape_kotlin_str(raw, span);
+        let (start, length) = value.range();
+        let name = if value.is_pool() {
+            &self.pools.extra_str[start..start + length]
+        } else {
+            &self.source[start..start + length]
+        };
+        (!name.is_empty() && !name.contains(['.', '/', ';', '[', '\0'])).then_some(value)
+    }
+
     pub fn parse_file(mut self) -> Result<KtFile<'src>, ParseError> {
         let start_span = self.current_span();
+        let header = self.cursor;
         self.skip_annotations();
+        let jvm_name = self.file_jvm_name(header);
         self.skip_semicolons();
 
         let (package_segments, package_name) = if self.match_token(TokenKind::Package) {
@@ -732,6 +763,7 @@ impl<'src> Parser<'src> {
         Ok(KtFile {
             source: self.source,
             package_name,
+            jvm_name,
             package_segments,
             imports,
             declarations,
@@ -856,12 +888,14 @@ impl<'src> Parser<'src> {
         }
         let mark = self.type_param_scratch.len();
         while !self.check(TokenKind::RAngle) && !self.is_at_end() {
+            let mut is_reified = false;
             loop {
                 self.skip_annotations();
                 if matches!(
                     self.peek_kind(),
                     Some(TokenKind::Reified | TokenKind::In | TokenKind::Out)
                 ) {
+                    is_reified |= self.check(TokenKind::Reified);
                     self.cursor += 1;
                 } else {
                     break;
@@ -878,6 +912,7 @@ impl<'src> Parser<'src> {
                 .unwrap_or(name.span);
             self.type_param_scratch.push(TypeParam {
                 name,
+                is_reified,
                 upper_bound,
                 span: Span::merge(name.span, end_span),
             });
@@ -1053,7 +1088,11 @@ impl<'src> Parser<'src> {
 
         // Definitely non-nullable type: `T & Any`
         if self.match_token(TokenKind::Amp) {
-            let _rhs = self.parse_type_ref()?;
+            let right = self.parse_type_ref()?;
+            current = self.alloc_type(TypeRef::DefinitelyNotNull {
+                inner: current,
+                span: Span::merge(start_span, self.pools.types[right.0 as usize].span()),
+            });
         }
 
         while self.match_token(TokenKind::Question) {
@@ -1074,8 +1113,10 @@ impl<'src> Parser<'src> {
         let mark = self.type_id_scratch.len();
         while !self.check(TokenKind::RAngle) && !self.is_at_end() {
             self.skip_annotations();
+            let mut variance = None;
             if let Some(tok) = self.peek().copied() {
                 if matches!(tok.kind, TokenKind::In | TokenKind::Out) {
+                    variance = Some(if tok.kind == TokenKind::In { TypeVariance::In } else { TypeVariance::Out });
                     self.cursor += 1;
                     self.skip_annotations();
                 } else if tok.kind == TokenKind::Star {
@@ -1097,6 +1138,9 @@ impl<'src> Parser<'src> {
                 }
             }
             let ty = self.parse_type_ref()?;
+            if let Some(variance) = variance {
+                self.pools.type_projections.insert(ty, variance);
+            }
             self.type_id_scratch.push(ty);
             if !self.match_token(TokenKind::Comma) {
                 break;
@@ -1586,7 +1630,9 @@ impl<'src> Parser<'src> {
                     ClassKind::EnumClass
                 } else if self.has_modifier(modifiers, TokenKind::Annotation) {
                     ClassKind::AnnotationClass
-                } else if self.has_modifier(modifiers, TokenKind::Value) {
+                } else if self.has_modifier(modifiers, TokenKind::Value)
+                    || self.has_modifier(modifiers, TokenKind::Inline)
+                {
                     ClassKind::ValueClass
                 } else {
                     ClassKind::Class
